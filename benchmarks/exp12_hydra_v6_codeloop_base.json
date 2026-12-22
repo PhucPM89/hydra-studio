@@ -1,0 +1,191 @@
+{
+  "solved_1shot": 2,
+  "solved_loop": 4,
+  "tests_1shot": "28/31",
+  "tests_loop": "30/31",
+  "total_s": 333.9,
+  "records": [
+    {
+      "id": "binary_search_first",
+      "shot1_score": "6/7",
+      "final_score": "7/7",
+      "solved": true,
+      "solved_round": 2,
+      "rounds": [
+        {
+          "round": 1,
+          "score": "6/7",
+          "ttft_s": 9.85,
+          "tps": 7.49,
+          "tokens": 122,
+          "spec_accepted": 64,
+          "t1_pct": 57.8,
+          "t2_pct": 34.4,
+          "t3_pct": 7.8
+        },
+        {
+          "round": 2,
+          "score": "7/7",
+          "ttft_s": 14.41,
+          "tps": 6.48,
+          "tokens": 137,
+          "spec_accepted": 75,
+          "t1_pct": 59.0,
+          "t2_pct": 33.0,
+          "t3_pct": 7.9
+        }
+      ],
+      "final_telemetry": "ALL_PASSED"
+    },
+    {
+      "id": "merge_intervals",
+      "shot1_score": "6/6",
+      "final_score": "6/6",
+      "solved": true,
+      "solved_round": 1,
+      "rounds": [
+        {
+          "round": 1,
+          "score": "6/6",
+          "ttft_s": 12.86,
+          "tps": 8.05,
+          "tokens": 69,
+          "spec_accepted": 31,
+          "t1_pct": 58.6,
+          "t2_pct": 33.9,
+          "t3_pct": 7.5
+        }
+      ],
+      "final_telemetry": "ALL_PASSED"
+    },
+    {
+      "id": "rle_compress",
+      "shot1_score": "5/6",
+      "final_score": "6/6",
+      "solved": true,
+      "solved_round": 4,
+      "rounds": [
+        {
+          "round": 1,
+          "score": "5/6",
+          "ttft_s": 11.77,
+          "tps": 7.08,
+          "tokens": 89,
+          "spec_accepted": 57,
+          "t1_pct": 58.2,
+          "t2_pct": 34.8,
+          "t3_pct": 7.0
+        },
+        {
+          "round": 2,
+          "score": "5/6",
+          "ttft_s": 12.64,
+          "tps": 9.84,
+          "tokens": 89,
+          "spec_accepted": 70,
+          "t1_pct": 60.4,
+          "t2_pct": 33.1,
+          "t3_pct": 6.5
+        },
+        {
+          "round": 3,
+          "score": "5/6",
+          "ttft_s": 11.53,
+          "tps": 10.27,
+          "tokens": 89,
+          "spec_accepted": 69,
+          "t1_pct": 60.2,
+          "t2_pct": 33.7,
+          "t3_pct": 6.2
+        },
+        {
+          "round": 4,
+          "score": "6/6",
+          "ttft_s": 10.54,
+          "tps": 10.05,
+          "tokens": 93,
+          "spec_accepted": 67,
+          "t1_pct": 60.6,
+          "t2_pct": 33.6,
+          "t3_pct": 5.9
+        }
+      ],
+      "final_telemetry": "ALL_PASSED"
+    },
+    {
+      "id": "longest_unique_substring",
+      "shot1_score": "7/7",
+      "final_score": "7/7",
+      "solved": true,
+      "solved_round": 1,
+      "rounds": [
+        {
+          "round": 1,
+          "score": "7/7",
+          "ttft_s": 10.97,
+          "tps": 6.72,
+          "tokens": 80,
+          "spec_accepted": 50,
+          "t1_pct": 60.7,
+          "t2_pct": 32.5,
+          "t3_pct": 6.8
+        }
+      ],
+      "final_telemetry": "ALL_PASSED"
+    },
+    {
+      "id": "lru_cache_ops",
+      "shot1_score": "4/5",
+      "final_score": "4/5",
+      "solved": false,
+      "solved_round": 0,
+      "rounds": [
+        {
+          "round": 1,
+          "score": "4/5",
+          "ttft_s": 33.59,
+          "tps": 7.5,
+          "tokens": 116,
+          "spec_accepted": 74,
+          "t1_pct": 59.2,
+          "t2_pct": 34.3,
+          "t3_pct": 6.4
+        },
+        {
+          "round": 2,
+          "score": "4/5",
+          "ttft_s": 17.21,
+          "tps": 10.43,
+          "tokens": 116,
+          "spec_accepted": 91,
+          "t1_pct": 61.8,
+          "t2_pct": 32.0,
+          "t3_pct": 6.1
+        },
+        {
+          "round": 3,
+          "score": "4/5",
+          "ttft_s": 18.78,
+          "tps": 9.52,
+          "tokens": 116,
+          "spec_accepted": 91,
+          "t1_pct": 61.5,
+          "t2_pct": 32.5,
+          "t3_pct": 5.9
+        },
+        {
+          "round": 4,
+          "score": "4/5",
+          "ttft_s": 16.39,
+          "tps": 9.77,
+          "tokens": 116,
+          "spec_accepted": 91,
+          "t1_pct": 61.4,
+          "t2_pct": 32.8,
+          "t3_pct": 5.8
+        }
+      ],
+      "final_telemetry": "Test #2 FAILED: lru_cache_ops(2, [('put',1,1),('put',2,2),('put',1,10),('put',3,3),('get',1),('get',2)]) -> got [-1, 2], expected [10, -1]"
+    }
+  ]
+}

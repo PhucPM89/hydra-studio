@@ -1,0 +1,60 @@
+{
+  "gpu_breakdown": {
+    "rms1_qkv_ms": 10.47,
+    "qkn_rope_ms": 4.81,
+    "gqa_ms": 6.29,
+    "o_proj_ms": 9.4,
+    "rms2_router_ms": 5.78,
+    "readback_ms": 4.22,
+    "moe_vram_5exp_ms": 11.85,
+    "sum_ms": 52.83
+  },
+  "runs": [
+    {
+      "tag": "v6b_d2_v960",
+      "vram_slots": 960,
+      "load_s": 11.37,
+      "wall_ms": 109.4,
+      "tps": 9.14,
+      "prefill_ms": 5325.8,
+      "attn_sync_ms": 33.28,
+      "cpu_ms": 18.8,
+      "io_wait_ms": 48.62,
+      "promo_ms": 2.45,
+      "lm_ms": 3.85,
+      "route_ms": 1.29,
+      "t1_pct": 51.0,
+      "t2_pct": 40.9,
+      "t3_pct": 8.1,
+      "pf_hits": 1768,
+      "pf_issued": 2264,
+      "vram_gb": 3.69,
+      "rss_gb": 6.5,
+      "cos_ref": 1.0,
+      "top1_ok": true
+    },
+    {
+      "tag": "v6b_d2_v1050",
+      "vram_slots": 1050,
+      "load_s": 7.98,
+      "wall_ms": 106.22,
+      "tps": 9.41,
+      "prefill_ms": 6763.3,
+      "attn_sync_ms": 35.2,
+      "cpu_ms": 19.01,
+      "io_wait_ms": 41.65,
+      "promo_ms": 3.94,
+      "lm_ms": 3.89,
+      "route_ms": 1.25,
+      "t1_pct": 54.7,
+      "t2_pct": 38.5,
+      "t3_pct": 6.7,
+      "pf_hits": 1480,
+      "pf_issued": 1929,
+      "vram_gb": 3.93,
+      "rss_gb": 6.42,
+      "cos_ref": 0.999998,
+      "top1_ok": true
+    }
+  ]
+}

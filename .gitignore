@@ -1,0 +1,50 @@
+# Large model weights & packed binary caches (50+ GB)
+models/
+bin/
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.snap
+*.idx
+
+# Compiled binaries & build artifacts
+*.dll
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.so
+*.dylib
+build/
+dist/
+
+# User runtime data, browser profiles & SQLite history
+hydra_studio/chrome_profile/
+hydra_studio/history.db*
+hydra_studio/static/hydra.ico
+agent_workspace/
+.hydra_studio/
+*.db
+*.db-wal
+*.db-shm
+config.json
+
+# Logs, caches & temporary files
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+Thumbs.db
+.DS_Store
+
+# IDE settings
+.vscode/
+.idea/

@@ -1,0 +1,17 @@
+[
+  {
+    "id": "binary_search_first",
+    "score": "7/7",
+    "solved": true,
+    "ttft_s": 19.58,
+    "decode_tps": 7.66,
+    "tokens": 320,
+    "t1_vram_pct": 47.2,
+    "t2_ram_pct": 44.1,
+    "t3_nvme_pct": 8.7,
+    "promotions": 1118,
+    "rss_gb": 5.82,
+    "cpu_pct": 69.2,
+    "telemetry": "ALL_PASSED"
+  }
+]

@@ -1,0 +1,82 @@
+{
+  "dense_baseline": {
+    "ppl": 5.57910231930441,
+    "top1_match_pct": 100.0,
+    "energy_recall_pct": 100.0,
+    "working_set_90pct_blocks": 100.0
+  },
+  "grid": [
+    {
+      "mode": "unpermuted_oracle",
+      "keep": 0.5,
+      "ppl": 15.461622733602832,
+      "top1_match_pct": 55.46875,
+      "energy_recall_pct": 76.64710803991088,
+      "working_set_90pct_blocks": 84.04017857142857
+    },
+    {
+      "mode": "permuted_oracle",
+      "keep": 0.5,
+      "ppl": 8.85260524707406,
+      "top1_match_pct": 67.5,
+      "energy_recall_pct": 82.30064614438966,
+      "working_set_90pct_blocks": 77.734375
+    },
+    {
+      "mode": "permuted_svd_router",
+      "keep": 0.5,
+      "ppl": 12.965045240488584,
+      "top1_match_pct": 58.59375,
+      "energy_recall_pct": 77.74507910422884,
+      "working_set_90pct_blocks": 63.89508928571429
+    },
+    {
+      "mode": "unpermuted_oracle",
+      "keep": 0.35,
+      "ppl": 85.22283325835983,
+      "top1_match_pct": 32.1875,
+      "energy_recall_pct": 65.46357301230508,
+      "working_set_90pct_blocks": 81.19419642857143
+    },
+    {
+      "mode": "permuted_oracle",
+      "keep": 0.35,
+      "ppl": 21.001909983871418,
+      "top1_match_pct": 51.25,
+      "energy_recall_pct": 72.41963014137201,
+      "working_set_90pct_blocks": 72.09821428571429
+    },
+    {
+      "mode": "permuted_svd_router",
+      "keep": 0.35,
+      "ppl": 38.490977398766546,
+      "top1_match_pct": 41.09375,
+      "energy_recall_pct": 66.55413611523959,
+      "working_set_90pct_blocks": 50.390625
+    },
+    {
+      "mode": "unpermuted_oracle",
+      "keep": 0.25,
+      "ppl": 453.34007918009684,
+      "top1_match_pct": 16.5625,
+      "energy_recall_pct": 57.354165150109104,
+      "working_set_90pct_blocks": 78.57142857142857
+    },
+    {
+      "mode": "permuted_oracle",
+      "keep": 0.25,
+      "ppl": 54.73913112470346,
+      "top1_match_pct": 35.78125,
+      "energy_recall_pct": 64.24520805218526,
+      "working_set_90pct_blocks": 67.52232142857143
+    },
+    {
+      "mode": "permuted_svd_router",
+      "keep": 0.25,
+      "ppl": 100.6973692426452,
+      "top1_match_pct": 27.8125,
+      "energy_recall_pct": 57.353255596025456,
+      "working_set_90pct_blocks": 39.564732142857146
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+[
+  {
+    "id": "binary_search_first",
+    "one_shot": "5/7",
+    "one_shot_ok": false,
+    "one_shot_s": 13.73,
+    "evo": "7/7",
+    "evo_ok": true,
+    "evo_rollouts": 3,
+    "evo_s": 30.47,
+    "evo_telemetry": "ALL_PASSED"
+  },
+  {
+    "id": "merge_intervals",
+    "one_shot": "4/6",
+    "one_shot_ok": false,
+    "one_shot_s": 15.15,
+    "evo": "5/6",
+    "evo_ok": false,
+    "evo_rollouts": 8,
+    "evo_s": 105.28,
+    "evo_telemetry": "Test #1 CRASHED: merge_intervals([]) -> IndexError: list index out of range (line 3)"
+  },
+  {
+    "id": "rle_compress",
+    "one_shot": "1/6",
+    "one_shot_ok": false,
+    "one_shot_s": 13.86,
+    "evo": "3/6",
+    "evo_ok": false,
+    "evo_rollouts": 8,
+    "evo_s": 78.26,
+    "evo_telemetry": "Test #2 FAILED: rle_compress('a') -> got '', expected 'a1' ; Test #4 FAILED: rle_compress('aaabbc') -> got 'a3b2', expected 'a3b2c1'"
+  },
+  {
+    "id": "longest_unique_substring",
+    "one_shot": "2/7",
+    "one_shot_ok": false,
+    "one_shot_s": 10.63,
+    "evo": "4/7",
+    "evo_ok": false,
+    "evo_rollouts": 8,
+    "evo_s": 95.69,
+    "evo_telemetry": "Test #3 FAILED: longest_unique_substring('aaaa') -> got 3, expected 1 ; Test #4 FAILED: longest_unique_substring('abcabcbb') -> got 5, expected 3"
+  },
+  {
+    "id": "lru_cache_ops",
+    "one_shot": "1/5",
+    "one_shot_ok": false,
+    "one_shot_s": 15.21,
+    "evo": "2/5",
+    "evo_ok": false,
+    "evo_rollouts": 8,
+    "evo_s": 100.98,
+    "evo_telemetry": "Test #1 FAILED: lru_cache_ops(2, [('put',1,1),('put',2,2),('get',1),('put',3,3),('get',2),('get',3)]) -> got [1, 2, 3], expected [1, -1, 3] ; Test #2 FAILED: lru_cache_ops(2, [('put',1,1),('put',2,2),('put',1,10),('put',3,3),('get',1),('get',2)]) -> got [-1, 2], expected [10, -1]"
+  }
+]

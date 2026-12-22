@@ -1,0 +1,111 @@
+{
+  "baseline": {
+    "model_id": "Qwen/Qwen2.5-1.5B",
+    "dtype": "float32",
+    "device": "CPU (AMD Ryzen 7 5800H, 8 threads)",
+    "peak_rss_mb": 6047.9,
+    "perplexity": {
+      "vi_systems": {
+        "tokens": 185,
+        "ppl": 19.246,
+        "prefill_s": 4.563
+      },
+      "vi_software": {
+        "tokens": 131,
+        "ppl": 23.629,
+        "prefill_s": 2.445
+      },
+      "code_python": {
+        "tokens": 181,
+        "ppl": 1.466,
+        "prefill_s": 2.909
+      },
+      "code_cpp_simd": {
+        "tokens": 147,
+        "ppl": 1.684,
+        "prefill_s": 2.524
+      },
+      "overall_ppl": 5.579
+    },
+    "generation": [
+      {
+        "id": "gen_vi_short",
+        "prompt_tokens": 29,
+        "generated_tokens": 48,
+        "ttft_s": 1.37,
+        "decode_tok_per_s": 3.87,
+        "ms_per_tok": 258.5,
+        "peak_rss_mb": 6046.9,
+        "output_preview": " Là bộ nhớ tạm thời được sử dụng để lưu trữ các giá trị tạm thời trong quá trình thực thi chương trình. Nó được phân bổ và giải phóng theo từng bước thực thi của hàm. Các giá trị được lưu trữ trong"
+      },
+      {
+        "id": "gen_py_code",
+        "prompt_tokens": 38,
+        "generated_tokens": 48,
+        "ttft_s": 1.351,
+        "decode_tok_per_s": 3.88,
+        "ms_per_tok": 257.8,
+        "peak_rss_mb": 6048.5,
+        "output_preview": "        def __init__(self, capacity):\n            self.capacity = capacity\n            self.cache = OrderedDict()\n\n        def get(self, key):\n            if key in self.cache:\n                self.cache.move_to_end(key)\n                return self.cache[key"
+      }
+    ]
+  },
+  "q4_v2": {
+    "title": "Qwen2.5-1.5B Base — C++ AVX2 v2 Q4_0 (0% GPU)",
+    "file_mb": 1095.2,
+    "rss_mb": 1584.0,
+    "perplexity": {
+      "vi_systems": 25.739,
+      "vi_software": 30.992,
+      "code_python": 1.509,
+      "code_cpp_simd": 1.828,
+      "overall_ppl": 6.584
+    },
+    "prefill_185_s": 2.942,
+    "generation": [
+      {
+        "id": "gen_vi_short",
+        "ttft_s": 0.306,
+        "decode_tok_per_s": 28.47,
+        "ms_per_tok": 35.1,
+        "output_preview": " Là bộ nhớ tạm thời trong hệ thống. Nó được sử dụng để lưu trữ các giá trị tạm thời trong quá trình xử lý. Khi một giá trị được sử dụng, nó sẽ được lưu trữ trong bộ nhớ Stack và khi không"
+      },
+      {
+        "id": "gen_py_code",
+        "ttft_s": 0.47,
+        "decode_tok_per_s": 28.91,
+        "ms_per_tok": 34.6,
+        "output_preview": "        def __init__(self, capacity):\n            self.cache = OrderedDict()\n            self.capacity = capacity\n\n        def get(self, key):\n            if key in self.cache:\n                # Đảo ngược thứ tự key-value trong OrderedDict\n               "
+      }
+    ]
+  },
+  "t158_v2": {
+    "title": "Qwen2.5-1.5B Base — C++ AVX2 v2 1.58-bit T-MAC (0% GPU)",
+    "file_mb": 626.6,
+    "rss_mb": 1118.8,
+    "perplexity": {
+      "vi_systems": 10699874.562,
+      "vi_software": 6723901.811,
+      "code_python": 912603.755,
+      "code_cpp_simd": 855064.224,
+      "overall_ppl": 2737622.468
+    },
+    "prefill_185_s": 1.726,
+    "generation": [
+      {
+        "id": "gen_vi_short",
+        "ttft_s": 0.302,
+        "decode_tok_per_s": 52.92,
+        "ms_per_tok": 18.9,
+        "output_preview": "1111111111881188888"
+      },
+      {
+        "id": "gen_py_code",
+        "ttft_s": 0.408,
+        "decode_tok_per_s": 50.23,
+        "ms_per_tok": 19.9,
+        "output_preview": ""
+      }
+    ]
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "model_id": "Qwen/Qwen2.5-1.5B",
+  "dtype": "float32",
+  "device": "CPU (AMD Ryzen 7 5800H, 8 threads)",
+  "peak_rss_mb": 6047.9,
+  "perplexity": {
+    "vi_systems": {
+      "tokens": 185,
+      "ppl": 19.246,
+      "prefill_s": 4.563
+    },
+    "vi_software": {
+      "tokens": 131,
+      "ppl": 23.629,
+      "prefill_s": 2.445
+    },
+    "code_python": {
+      "tokens": 181,
+      "ppl": 1.466,
+      "prefill_s": 2.909
+    },
+    "code_cpp_simd": {
+      "tokens": 147,
+      "ppl": 1.684,
+      "prefill_s": 2.524
+    },
+    "overall_ppl": 5.579
+  },
+  "generation": [
+    {
+      "id": "gen_vi_short",
+      "prompt_tokens": 29,
+      "generated_tokens": 48,
+      "ttft_s": 1.37,
+      "decode_tok_per_s": 3.87,
+      "ms_per_tok": 258.5,
+      "peak_rss_mb": 6046.9,
+      "output_preview": " Là bộ nhớ tạm thời được sử dụng để lưu trữ các giá trị tạm thời trong quá trình thực thi chương trình. Nó được phân bổ và giải phóng theo từng bước thực thi của hàm. Các giá trị được lưu trữ trong"
+    },
+    {
+      "id": "gen_py_code",
+      "prompt_tokens": 38,
+      "generated_tokens": 48,
+      "ttft_s": 1.351,
+      "decode_tok_per_s": 3.88,
+      "ms_per_tok": 257.8,
+      "peak_rss_mb": 6048.5,
+      "output_preview": "        def __init__(self, capacity):\n            self.capacity = capacity\n            self.cache = OrderedDict()\n\n        def get(self, key):\n            if key in self.cache:\n                self.cache.move_to_end(key)\n                return self.cache[key"
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "gate1_profiler": {
+    "wall_ms_per_tok": 140.69,
+    "tps": 7.11,
+    "attn_sync_ms": 43.58,
+    "cpu_mlp_ms": 20.28,
+    "io_wait_ms": 69.38,
+    "promo_ms": 2.95,
+    "lm_head_ms": 1.87,
+    "route_ms": 0.15,
+    "gpu_moe_enq_ms": 0.64,
+    "add_enq_ms": 0.55,
+    "unmeasured_ms": 1.29,
+    "t1_pct": 49.7,
+    "t2_pct": 40.3,
+    "t3_pct": 10.0,
+    "promos_per_tok": 11.61
+  },
+  "gate2_prefetch": {
+    "top8_recall": 0.844,
+    "top12_recall": 0.9475,
+    "top16_recall": 0.9734,
+    "early_l0_15": 0.7908,
+    "mid_l16_31": 0.8763,
+    "late_l32_46": 0.8615
+  },
+  "gate3_self_spec": {
+    "union_b2_mean": 12.66,
+    "union_b4_mean": 19.23,
+    "union_b5_mean": 22.37,
+    "verify_b4_ms": 290.32,
+    "verify_b5_ms": 267.67,
+    "drafts": [
+      {
+        "draft_k": 2,
+        "no_nvme": 1,
+        "alpha_top1": 0.5312,
+        "t_draft_ms": 46.11,
+        "draft_tps": 21.69,
+        "exp_toks_g4": 2.04,
+        "est_spec_ms_tok": 221.29,
+        "est_speedup": 0.64
+      },
+      {
+        "draft_k": 3,
+        "no_nvme": 1,
+        "alpha_top1": 0.8281,
+        "t_draft_ms": 48.07,
+        "draft_tps": 20.8,
+        "exp_toks_g4": 3.55,
+        "est_spec_ms_tok": 129.48,
+        "est_speedup": 1.09
+      },
+      {
+        "draft_k": 4,
+        "no_nvme": 1,
+        "alpha_top1": 0.8906,
+        "t_draft_ms": 50.04,
+        "draft_tps": 19.98,
+        "exp_toks_g4": 4.02,
+        "est_spec_ms_tok": 116.39,
+        "est_speedup": 1.21
+      },
+      {
+        "draft_k": 4,
+        "no_nvme": 0,
+        "alpha_top1": 0.8906,
+        "t_draft_ms": 65.76,
+        "draft_tps": 15.21,
+        "exp_toks_g4": 4.02,
+        "est_spec_ms_tok": 132.03,
+        "est_speedup": 1.07
+      }
+    ]
+  }
+}

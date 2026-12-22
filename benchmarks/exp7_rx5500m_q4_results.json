@@ -1,0 +1,23 @@
+{
+  "device": "AMD Radeon RX 5500M (OpenCL 2.0, gfx1012)",
+  "load_s": 3.63,
+  "vram_mb": 1208.8,
+  "host_rss_mb": 521.7,
+  "parity_max_diff": 0.3784,
+  "parity_cos_sim": 0.999922,
+  "parity_top1_match": true,
+  "overall_ppl": 6.559,
+  "per_sample_ppl": {
+    "vi_systems": 25.463,
+    "vi_software": 31.282,
+    "code_python": 1.506,
+    "code_cpp_simd": 1.812
+  },
+  "ttft_short_tok": 29,
+  "ttft_short_s": 0.2493,
+  "ttft_long_tok": 185,
+  "ttft_long_s": 1.7385,
+  "decode_logits_tps": 75.09,
+  "decode_greedy_tps": 76.25,
+  "cpu_pct_during_gpu_decode": 20.9
+}
