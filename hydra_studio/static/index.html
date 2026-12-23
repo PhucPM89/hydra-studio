@@ -1610,7 +1610,7 @@ function updateExportLinks() {
 function renderTelemetry(t, chromeRunning) {
   const d = document.getElementById('engDot');
   d.className = 'sdot ' + (t.load_error ? 'err' : (t.loaded ? 'ready' : ''));
-  document.getElementById('sbStatus').textContent = t.load_error ? 'Error' : (t.loaded ? `HYDRA v11.4 (${t.load_s}s)` : 'Loading...');
+  document.getElementById('sbStatus').textContent = t.load_error ? 'Error' : (t.loaded ? `HYDRA ${t.engine_version || 'v12'} (${t.load_s}s)` : 'Loading...');
   document.getElementById('sbMem').textContent = `VRAM ${t.vram_gb}G · RAM ${t.ram_gb}G`;
   document.getElementById('sbCtx').textContent = `${t.ctx_used} / ${t.max_ctx}`;
   document.getElementById('sbSpeed').textContent = t.tps ? `${t.tps} tok/s` : '';

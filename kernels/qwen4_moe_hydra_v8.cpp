@@ -418,6 +418,85 @@ static inline void accum_v8_down_block_avx2_multi(
     }
 }
 
+// ============================================================================
+// HYDRA v12 (3.25 bpw = Sign8+VQ512 + 1-Bit Residual Sign, 104 B/block, 832 B/row)
+// ============================================================================
+static inline void dot_v12_q8_avx2_multi(const uint8_t* row832, const BlockQ8Rot* const* ys, int M_tok, float* out) {
+    const __m256i ones    = _mm256_set1_epi16(1);
+    const __m256i ones_u8 = _mm256_set1_epi8(1);
+    float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < 8; ++b) {
+        const uint8_t* bp = row832 + b * 104;
+        const float d_w = f16_to_f32_hw(rd_u16(bp));
+        const float r_w = f16_to_f32_hw(rd_u16(bp + 2)) * 32.0f;
+        const uint8_t* signs     = bp + 4;
+        const uint8_t* idx_lo    = bp + 36;
+        const uint32_t hi32      = rd_u32(bp + 68);
+        const uint8_t* res_signs = bp + 72;
+
+        __m256i acc[4], racc[4];
+        for (int m = 0; m < M_tok; ++m) { acc[m] = _mm256_setzero_si256(); racc[m] = _mm256_setzero_si256(); }
+
+        for (int g4 = 0; g4 < 8; ++g4) {
+            __m256i mag  = load_cb512_x4(idx_lo + g4 * 4, (hi32 >> (g4 * 4)) & 0xFu);
+            __m256i sgn  = expand_sign32_pm1(rd_u32(signs + g4 * 4));
+            __m256i rsgn = expand_sign32_pm1(rd_u32(res_signs + g4 * 4));
+            int xoff = g4 * 32;
+            for (int m = 0; m < M_tok; ++m) {
+                __m256i x  = _mm256_load_si256((const __m256i*)(ys[m][b].qs + xoff));
+                __m256i sx = _mm256_sign_epi8(x, sgn);
+                __m256i rx = _mm256_sign_epi8(x, rsgn);
+                acc[m]  = _mm256_add_epi32(acc[m],  _mm256_madd_epi16(_mm256_maddubs_epi16(mag, sx), ones));
+                racc[m] = _mm256_add_epi32(racc[m], _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, rx), ones));
+            }
+        }
+        for (int m = 0; m < M_tok; ++m) {
+            sumf[m] += ys[m][b].d_div32 * (d_w * (float)hsum256_epi32(acc[m]) + r_w * (float)hsum256_epi32(racc[m]));
+        }
+    }
+    for (int m = 0; m < M_tok; ++m) out[m] = sumf[m];
+}
+
+static inline void accum_v12_down_block_avx2_multi(
+    const uint8_t* bp104, const float* hv_div32s, float* const* y_blks, int M_tok)
+{
+    const __m256 vd = _mm256_set1_ps(f16_to_f32_hw(rd_u16(bp104)) * (1.0f / 32.0f));
+    const __m256 vr = _mm256_set1_ps(f16_to_f32_hw(rd_u16(bp104 + 2)));
+    __m256 vhv[4];
+    for (int m = 0; m < M_tok; ++m) vhv[m] = _mm256_set1_ps(hv_div32s[m] * 32.0f);
+    const uint8_t* signs     = bp104 + 4;
+    const uint8_t* idx_lo    = bp104 + 36;
+    const uint32_t hi32      = rd_u32(bp104 + 68);
+    const uint8_t* res_signs = bp104 + 72;
+
+    for (int g4 = 0; g4 < 8; ++g4) {
+        __m256i mag  = load_cb512_x4(idx_lo + g4 * 4, (hi32 >> (g4 * 4)) & 0xFu);
+        __m256i sgn  = expand_sign32_pm1(rd_u32(signs + g4 * 4));
+        __m256i wi8  = _mm256_sign_epi8(mag, sgn);
+        __m256i rsgn = expand_sign32_pm1(rd_u32(res_signs + g4 * 4));
+
+        __m128i lo16  = _mm256_castsi256_si128(wi8);
+        __m128i hi16  = _mm256_extracti128_si256(wi8, 1);
+        __m128i rlo16 = _mm256_castsi256_si128(rsgn);
+        __m128i rhi16 = _mm256_extracti128_si256(rsgn, 1);
+
+        __m256 f0 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16)),                    _mm256_mul_ps(vr, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(rlo16))));
+        __m256 f1 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8))), _mm256_mul_ps(vr, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(rlo16, 8)))));
+        __m256 f2 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16)),                    _mm256_mul_ps(vr, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(rhi16))));
+        __m256 f3 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8))), _mm256_mul_ps(vr, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(rhi16, 8)))));
+
+        int off = g4 * 32;
+        for (int m = 0; m < M_tok; ++m) {
+            float* yp = y_blks[m] + off;
+            __m256 sc = vhv[m];
+            _mm256_store_ps(yp +  0, _mm256_fmadd_ps(sc, f0, _mm256_load_ps(yp +  0)));
+            _mm256_store_ps(yp +  8, _mm256_fmadd_ps(sc, f1, _mm256_load_ps(yp +  8)));
+            _mm256_store_ps(yp + 16, _mm256_fmadd_ps(sc, f2, _mm256_load_ps(yp + 16)));
+            _mm256_store_ps(yp + 24, _mm256_fmadd_ps(sc, f3, _mm256_load_ps(yp + 24)));
+        }
+    }
+}
+
 // Lock-Free Hybrid Spin-Wait 8-Core Thread Pool (0.3 us wake latency across all 40 layers, 0% idle CPU!)
 struct SpinPool {
     int n_threads = 8;
@@ -522,8 +601,10 @@ struct Hydra7Stats {
 
 struct Q8SoA { cl_mem buf = nullptr; cl_ulong d_off = 0; bool is_q4 = false; };
 
-static constexpr uint64_t V8_MAT_BYTES  = 286720ull; // 512 * 8 * 70 B
-static constexpr uint64_t V8_EXP_STRIDE = 860160ull; // 3 * 286720 B = 210 * 4096 B (exact!)
+static constexpr uint64_t V8_MAT_BYTES   = 286720ull;  // 512 * 8 * 70 B
+static constexpr uint64_t V8_EXP_STRIDE  = 860160ull;  // 3 * 286720 B = 210 * 4096 B (exact!)
+static constexpr uint64_t V12_MAT_BYTES  = 425984ull;  // 512 * 8 * 104 B = 104 * 4096 B (exact!)
+static constexpr uint64_t V12_EXP_STRIDE = 1277952ull; // 3 * 425984 B = 312 * 4096 B (exact!)
 static constexpr int NUM_IO_WORKERS = 4;
 static constexpr int MAX_B = 4;
 
@@ -638,7 +719,12 @@ struct Hydra8Engine {
     alignas(32) float h_ple_emb_async[MAX_B * 2048];
     std::vector<int32_t> tok_history;
 
-    // UNIFIED SINGLE-POOL Exclusive 3-Tier V8 Cache (all 10,240 experts = 860,160 B!)
+    // UNIFIED SINGLE-POOL Exclusive 3-Tier Cache (auto-detects v8 860,160 B or v12 1,277,952 B!)
+    bool     is_v12     = false;
+    uint64_t exp_stride = V8_EXP_STRIDE;
+    uint64_t mat_bytes  = V8_MAT_BYTES;
+    size_t   row_bytes  = 560;
+    size_t   blk_bytes  = 70;
     int vram_cap = 760, ram_cap = 6600;
     cl_mem   d_vram_pool = nullptr;
     uint8_t* h_ram_pool  = nullptr;
@@ -745,7 +831,7 @@ struct Hydra8Engine {
         return { alloc_gpu(tot_sz, soa.data()), (cl_ulong)d_off, false };
     }
 
-    inline uint64_t exp_file_offset(int gid) const { return (uint64_t)gid * V8_EXP_STRIDE; }
+    inline uint64_t exp_file_offset(int gid) const { return (uint64_t)gid * exp_stride; }
 
     int alloc_ram_slot_locked(int avoid_layer) {
         int best = -1;
@@ -813,8 +899,8 @@ struct Hydra8Engine {
         if (best < 0 || (vram_owner[best] >= 0 && exp_freq[gid] <= min_f + 2)) return;
         int rs = exp_slot[gid];
         cl_event ev = nullptr;
-        if (cl.EnqueueWriteBuffer(q_dma, d_vram_pool, 0, (size_t)((uint64_t)best * V8_EXP_STRIDE),
-                (size_t)V8_EXP_STRIDE, h_ram_pool + (uint64_t)rs * V8_EXP_STRIDE, 0, nullptr, &ev) == CL_SUCCESS && ev) {
+        if (cl.EnqueueWriteBuffer(q_dma, d_vram_pool, 0, (size_t)((uint64_t)best * exp_stride),
+                (size_t)exp_stride, h_ram_pool + (uint64_t)rs * exp_stride, 0, nullptr, &ev) == CL_SUCCESS && ev) {
             cl.Flush(q_dma);
             pending_dma = {true, ev, gid, best, rs};
         }
@@ -878,7 +964,7 @@ struct Hydra8Engine {
 
     void io_worker_loop(int wid) {
         HANDLE h = h_exp_io[wid];
-        uint8_t* tmp_buf = (uint8_t*)_aligned_malloc((size_t)V8_EXP_STRIDE, 4096);
+        uint8_t* tmp_buf = (uint8_t*)_aligned_malloc((size_t)exp_stride, 4096);
         while (true) {
             int gid = -1;
             {
@@ -890,7 +976,7 @@ struct Hydra8Engine {
                 if (gid < 0) continue;
                 if (exp_tier[gid] != 0) { exp_inflight[gid] = 0; done_cv.notify_all(); continue; }
             }
-            DWORD sz = (DWORD)V8_EXP_STRIDE;
+            DWORD sz = (DWORD)exp_stride;
             LARGE_INTEGER li; li.QuadPart = (LONGLONG)exp_file_offset(gid);
             SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
             DWORD got = 0; ReadFile(h, tmp_buf, sz, &got, nullptr);
@@ -898,7 +984,7 @@ struct Hydra8Engine {
                 std::lock_guard<std::mutex> lk(cache_mtx);
                 if (exp_tier[gid] == 0 && got == sz) {
                     int rs = alloc_ram_slot_locked(gid >> 8);
-                    memcpy(h_ram_pool + (uint64_t)rs * V8_EXP_STRIDE, tmp_buf, sz);
+                    memcpy(h_ram_pool + (uint64_t)rs * exp_stride, tmp_buf, sz);
                     ram_owner[rs] = gid; exp_tier[gid] = 2; exp_slot[gid] = rs; exp_ts[gid] = ++global_tick;
                 }
                 exp_inflight[gid] = 0;
@@ -1100,8 +1186,8 @@ struct Hydra8Engine {
                 int old_v = vram_owner[vs];
                 if (old_v >= 0) { exp_tier[old_v] = 0; exp_slot[old_v] = -1; }
                 cl.EnqueueWriteBuffer(q_comp, d_vram_pool, 0,
-                    (size_t)vs * (size_t)V8_EXP_STRIDE, (size_t)V8_EXP_STRIDE,
-                    h_ram_pool + (uint64_t)rs * V8_EXP_STRIDE, 0, nullptr, nullptr);
+                    (size_t)vs * (size_t)exp_stride, (size_t)exp_stride,
+                    h_ram_pool + (uint64_t)rs * exp_stride, 0, nullptr, nullptr);
                 ram_owner[rs] = -1;
                 vram_owner[vs] = gid; exp_tier[gid] = 1; exp_slot[gid] = vs;
                 stats.promotions++;
@@ -1486,15 +1572,20 @@ struct Hydra8Engine {
                     int i1 = (tot_rows * (tid + 1)) / nt_p;
                     for (int idx = i0; idx < i1; ++idx) {
                         int j = idx >> 9, r = idx & 511;
-                        const uint8_t* ep = pool_base + (uint64_t)jobs[j].rslot * V8_EXP_STRIDE;
-                        const uint8_t* gp = ep + (size_t)r * 560;
-                        const uint8_t* up = ep + V8_MAT_BYTES + (size_t)r * 560;
+                        const uint8_t* ep = pool_base + (uint64_t)jobs[j].rslot * exp_stride;
+                        const uint8_t* gp = ep + (size_t)r * row_bytes;
+                        const uint8_t* up = ep + mat_bytes + (size_t)r * row_bytes;
                         int nt = jobs[j].n_toks;
                         const BlockQ8Rot* ys[MAX_B];
                         for (int m = 0; m < nt; ++m) ys[m] = ffn_q8rot[jobs[j].toks[m]];
                         float gv[MAX_B], uv[MAX_B];
-                        dot_v8_q8_avx2_multi(gp, ys, nt, gv);
-                        dot_v8_q8_avx2_multi(up, ys, nt, uv);
+                        if (is_v12) {
+                            dot_v12_q8_avx2_multi(gp, ys, nt, gv);
+                            dot_v12_q8_avx2_multi(up, ys, nt, uv);
+                        } else {
+                            dot_v8_q8_avx2_multi(gp, ys, nt, gv);
+                            dot_v8_q8_avx2_multi(up, ys, nt, uv);
+                        }
                         for (int m = 0; m < nt; ++m) {
                             h_mid_cpu[mid_off[j] + m][r] = (gv[m] / (1.0f + expf(-gv[m]))) * uv[m];
                         }
@@ -1533,7 +1624,7 @@ struct Hydra8Engine {
                 cpu_pool.run([&](int tid, int nt_p) {
                     for (int b = tid; b < 8; b += nt_p) {
                         for (int j = 0; j < nj; ++j) {
-                            const uint8_t* ep_down = pool_base + (uint64_t)jobs[j].rslot * V8_EXP_STRIDE + 2 * V8_MAT_BYTES + (size_t)b * 70;
+                            const uint8_t* ep_down = pool_base + (uint64_t)jobs[j].rslot * exp_stride + 2 * mat_bytes + (size_t)b * blk_bytes;
                             const int nt = jobs[j].n_toks;
                             const int ac = act_cnt_j[j];
                             const int* aidx = act_idx_cpu[j];
@@ -1555,7 +1646,8 @@ struct Hydra8Engine {
                                         mc++;
                                     }
                                 }
-                                accum_v8_down_block_avx2_multi(ep_down + (size_t)r * 560, hvs, yps, mc);
+                                if (is_v12) accum_v12_down_block_avx2_multi(ep_down + (size_t)r * row_bytes, hvs, yps, mc);
+                                else        accum_v8_down_block_avx2_multi (ep_down + (size_t)r * row_bytes, hvs, yps, mc);
                             }
                         }
                     }
@@ -1801,11 +1893,16 @@ struct Hydra8Engine {
             int i0 = (4096 * tid) / nt_p, i1 = (4096 * (tid + 1)) / nt_p;
             for (int ii = i0; ii < i1; ++ii) {
                 int j = ii >> 9, r = ii & 511;
-                const uint8_t* ep = eb + (uint64_t)te[j] * V8_EXP_STRIDE;
+                const uint8_t* ep = eb + (uint64_t)te[j] * exp_stride;
                 const BlockQ8Rot* ys[1] = { q8_fin };
                 float gv[1], uv[1];
-                dot_v8_q8_avx2_multi(ep + (size_t)r * 560, ys, 1, gv);
-                dot_v8_q8_avx2_multi(ep + V8_MAT_BYTES + (size_t)r * 560, ys, 1, uv);
+                if (is_v12) {
+                    dot_v12_q8_avx2_multi(ep + (size_t)r * row_bytes, ys, 1, gv);
+                    dot_v12_q8_avx2_multi(ep + mat_bytes + (size_t)r * row_bytes, ys, 1, uv);
+                } else {
+                    dot_v8_q8_avx2_multi(ep + (size_t)r * row_bytes, ys, 1, gv);
+                    dot_v8_q8_avx2_multi(ep + mat_bytes + (size_t)r * row_bytes, ys, 1, uv);
+                }
                 h_mid[j][r] = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
             }
         });
@@ -1821,13 +1918,14 @@ struct Hydra8Engine {
             for (int b = tid; b < 8; b += nt_p) {
                 float* y_blk = y_rot + b * 256;
                 for (int j = 0; j < 8; ++j) {
-                    const uint8_t* ep_d = eb + (uint64_t)te[j] * V8_EXP_STRIDE + 2 * V8_MAT_BYTES + (size_t)b * 70;
+                    const uint8_t* ep_d = eb + (uint64_t)te[j] * exp_stride + 2 * mat_bytes + (size_t)b * blk_bytes;
                     float ew_div32 = tw[j] * (1.0f / 32.0f);
                     int ac = acnt[j];
                     for (int a = 0; a < ac; ++a) {
                         int r = aidx[j][a];
                         float hv = h_mid[j][r] * ew_div32;
-                        accum_v8_down_block_avx2_multi(ep_d + (size_t)r * 560, &hv, &y_blk, 1);
+                        if (is_v12) accum_v12_down_block_avx2_multi(ep_d + (size_t)r * row_bytes, &hv, &y_blk, 1);
+                        else        accum_v8_down_block_avx2_multi (ep_d + (size_t)r * row_bytes, &hv, &y_blk, 1);
                     }
                 }
             }
@@ -1959,13 +2057,14 @@ struct Hydra8Engine {
         mtp.router_q8 = upload_f32_as_q8_soa((const float*)rbuf.data(), rde.d0, rde.d1);
         fclose(f);
 
-        // Load compact 210 MiB V8 MTP experts from sibling qwen4_35b_mtp_exps_v8.bin!
+        // Load compact MTP experts (v12 312 MiB or v8 210 MiB matching active engine format!)
         std::string sp(mtp_path);
         size_t sl = sp.find_last_of("\\/");
-        std::string v8_mtp_exps = (sl != std::string::npos ? sp.substr(0, sl + 1) : "") + "qwen4_35b_mtp_exps_v8.bin";
+        std::string mtp_exps_fn = is_v12 ? "qwen4_35b_mtp_exps_v12.bin" : "qwen4_35b_mtp_exps_v8.bin";
+        std::string v8_mtp_exps = (sl != std::string::npos ? sp.substr(0, sl + 1) : "") + mtp_exps_fn;
         FILE* fm = fopen(v8_mtp_exps.c_str(), "rb");
-        if (!fm) { fprintf(stderr, "[Hydra8] Missing %s\n", v8_mtp_exps.c_str()); return false; }
-        size_t exps_sz = 256ull * (size_t)V8_EXP_STRIDE;
+        if (!fm) { fprintf(stderr, "[Hydra] Missing %s\n", v8_mtp_exps.c_str()); return false; }
+        size_t exps_sz = 256ull * (size_t)exp_stride;
         mtp.exps_v8_ram.resize(exps_sz);
         if (fread(mtp.exps_v8_ram.data(), 1, exps_sz, fm) != exps_sz) { fclose(fm); return false; }
         fclose(fm);
@@ -1981,7 +2080,8 @@ struct Hydra8Engine {
         mtp.d_argmax_idx    = alloc_gpu(256 * sizeof(int32_t));
         mtp.d_argmax_out    = alloc_gpu(2 * sizeof(int32_t));
         mtp.loaded = true;
-        fprintf(stderr, "[Hydra8] MTP blk.40 (VQ512 210 MiB) loaded! Total VRAM=%.2f GiB | Total RAM=%.2f GiB\n",
+        fprintf(stderr, "[Hydra%s] MTP blk.40 (%s %.0f MiB) loaded! Total VRAM=%.2f GiB | Total RAM=%.2f GiB\n",
+                is_v12 ? "12" : "8", is_v12 ? "VQ512+Res1b" : "VQ512", (double)exps_sz / (1024.0*1024.0),
                 (double)total_vram_bytes / (1024.0*1024.0*1024.0), (double)total_ram_bytes / (1024.0*1024.0*1024.0));
         return true;
     }
@@ -2043,6 +2143,21 @@ EXPORT void* hydra7_load(
     memset(eng->exp_ts, 0, sizeof(eng->exp_ts));
     memset(eng->exp_inflight, 0, sizeof(eng->exp_inflight));
 
+    // Auto-detect HYDRA v12 (3.25 bpw, 1,277,952 B/exp) vs HYDRA v8 (2.19 bpw, 860,160 B/exp) from file size!
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExA(experts_v8_path, GetFileExInfoStandard, &fad)) {
+            uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+            if (fsz == 10240ull * V12_EXP_STRIDE) {
+                eng->is_v12     = true;
+                eng->exp_stride = V12_EXP_STRIDE;
+                eng->mat_bytes  = V12_MAT_BYTES;
+                eng->row_bytes  = 832;
+                eng->blk_bytes  = 104;
+            }
+        }
+    }
+
     FILE* fc = fopen(core_path, "rb");
     if (!fc) { delete eng; return nullptr; }
     if (fread(&eng->hdr, sizeof(CoreHeader), 1, fc) != 1 || memcmp(eng->hdr.magic, "HYDRA7Q4", 8) != 0) { fclose(fc); delete eng; return nullptr; }
@@ -2080,9 +2195,9 @@ EXPORT void* hydra7_load(
     eng->q_comp = eng->cl.CreateCommandQueue(eng->ctx, chosen, qprop, &err);
     eng->q_dma  = eng->cl.CreateCommandQueue(eng->ctx, chosen, 0, &err);
 
-    const char* srcs[8] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7 };
-    size_t slens[8] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]) };
-    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 8, srcs, slens, &err);
+    const char* srcs[9] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7, QWEN4_HYDRA_CL_V12_PART8 };
+    size_t slens[9] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]), strlen(srcs[8]) };
+    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 9, srcs, slens, &err);
     err = eng->cl.BuildProgram(eng->prog, 1, &chosen, "-cl-mad-enable -cl-fast-relaxed-math", nullptr, nullptr);
     if (err != CL_SUCCESS) {
         size_t log_sz = 0; eng->cl.GetProgramBuildInfo(eng->prog, chosen, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
@@ -2106,9 +2221,9 @@ EXPORT void* hydra7_load(
     MK_K(k_router_build,  "router_top8_build_t1_meta");
     MK_K(k_fwht_b,        "fwht_2048_sign_batch");
     MK_K(k_fwht_unrot_sum,"fwht_2048_unrotate_sum_batch");
-    MK_K(k_v8_gu,         "moe_v8_gate_up_batch");
+    MK_K(k_v8_gu,         eng->is_v12 ? "moe_v12_gate_up_batch"    : "moe_v8_gate_up_batch");
     MK_K(k_v8_topk,       "moe_v8_topk_select");
-    MK_K(k_v8_down,       "moe_v8_down_sparse_batch");
+    MK_K(k_v8_down,       eng->is_v12 ? "moe_v12_down_sparse_batch": "moe_v8_down_sparse_batch");
     MK_K(k_hc_init_b,     "hc_init_repeat_batch");
     MK_K(k_hc_norm_b,     "hc_grouped_rmsnorm_batch");
     MK_K(k_hc_pack_lo,    "hc_pack_lo_batch");
@@ -2255,11 +2370,11 @@ EXPORT void* hydra7_load(
     eng->d_lora_mid    = eng->alloc_gpu(MAX_B * 64 * 4);
 
     if (eng->vram_cap > 0) {
-        eng->d_vram_pool = eng->alloc_gpu((size_t)eng->vram_cap * (size_t)V8_EXP_STRIDE);
+        eng->d_vram_pool = eng->alloc_gpu((size_t)eng->vram_cap * (size_t)eng->exp_stride);
         eng->vram_owner.assign(eng->vram_cap, -1);
     }
     eng->cpu_pool.start(eng->threads);
-    size_t rb = (size_t)eng->ram_cap * (size_t)V8_EXP_STRIDE;
+    size_t rb = (size_t)eng->ram_cap * (size_t)eng->exp_stride;
     eng->h_ram_pool = (uint8_t*)_aligned_malloc(rb, 4096);
     eng->ram_owner.assign(eng->ram_cap, -1);
     eng->total_ram_bytes += rb;
@@ -2278,7 +2393,8 @@ EXPORT void* hydra7_load(
 
     eng->reset_state();
     eng->stats.vram_bytes = eng->total_vram_bytes; eng->stats.ram_bytes = eng->total_ram_bytes;
-    fprintf(stderr, "[Hydra8] Ready! Unified VQ512+Sparse50 | VRAM=%.2f GiB (T1=%d) | RAM=%.2f GiB (T2=%d) -> %.1f%% of 35B in memory!\n",
+    fprintf(stderr, "[Hydra%s] Ready! Unified %s+Sparse50 | VRAM=%.2f GiB (T1=%d) | RAM=%.2f GiB (T2=%d) -> %.1f%% of 35B in memory!\n",
+            eng->is_v12 ? "12" : "8", eng->is_v12 ? "VQ512+Res1b(3.25b)" : "VQ512(2.19b)",
             (double)eng->total_vram_bytes / (1024.0*1024.0*1024.0), eng->vram_cap,
             (double)eng->total_ram_bytes  / (1024.0*1024.0*1024.0), eng->ram_cap,
             100.0 * (double)(eng->vram_cap + eng->ram_cap) / 10240.0);
@@ -2567,20 +2683,21 @@ EXPORT int hydra7_prewarm_hot_cache(void* h, const char* path) {
     int n_r = std::min((int)gids.size() - n_v, eng->ram_cap);
     int tot = n_v + n_r;
 
-    // Streaming 32-expert chunk VRAM prewarm (only 27 MiB temp buffer -> 0% Windows Pagefile Trim!)
+    // Streaming 32-expert chunk VRAM prewarm (0% Windows Pagefile Trim!)
     std::atomic<int> loaded{0};
-    DWORD sz = (DWORD)V8_EXP_STRIDE;
+    const uint64_t estr = eng->exp_stride;
+    DWORD sz = (DWORD)estr;
 
     if (n_v > 0) {
         const int CHUNK = 32;
-        std::vector<uint8_t> chunk_buf((size_t)CHUNK * (size_t)V8_EXP_STRIDE);
+        std::vector<uint8_t> chunk_buf((size_t)CHUNK * (size_t)estr);
         for (int base = 0; base < n_v; base += CHUNK) {
             int cnt = std::min(CHUNK, n_v - base);
             #pragma omp parallel num_threads(NUM_IO_WORKERS)
             {
                 int wid = omp_get_thread_num();
                 HANDLE hr = eng->h_exp_io[wid];
-                uint8_t* tmp = (uint8_t*)_aligned_malloc((size_t)V8_EXP_STRIDE, 4096);
+                uint8_t* tmp = (uint8_t*)_aligned_malloc((size_t)estr, 4096);
                 #pragma omp for schedule(dynamic, 2)
                 for (int c = 0; c < cnt; ++c) {
                     int i = base + c;
@@ -2589,7 +2706,7 @@ EXPORT int hydra7_prewarm_hot_cache(void* h, const char* path) {
                     SetFilePointerEx(hr, li, nullptr, FILE_BEGIN);
                     DWORD got = 0;
                     if (!ReadFile(hr, tmp, sz, &got, nullptr) || got != sz) continue;
-                    memcpy(chunk_buf.data() + (size_t)c * V8_EXP_STRIDE, tmp, sz);
+                    memcpy(chunk_buf.data() + (size_t)c * estr, tmp, sz);
                     eng->exp_freq[gid] = std::max(1u, freqs[gid]);
                     eng->exp_ts[gid] = (uint64_t)(tot - i);
                     eng->vram_owner[i] = gid; eng->exp_tier[gid] = 1; eng->exp_slot[gid] = i;
@@ -2598,7 +2715,7 @@ EXPORT int hydra7_prewarm_hot_cache(void* h, const char* path) {
                 _aligned_free(tmp);
             }
             eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->d_vram_pool, 1,
-                (size_t)base * (size_t)V8_EXP_STRIDE, (size_t)cnt * (size_t)V8_EXP_STRIDE,
+                (size_t)base * (size_t)estr, (size_t)cnt * (size_t)estr,
                 chunk_buf.data(), 0, nullptr, nullptr);
         }
     }
@@ -2609,7 +2726,7 @@ EXPORT int hydra7_prewarm_hot_cache(void* h, const char* path) {
         {
             int wid = omp_get_thread_num();
             HANDLE hr = eng->h_exp_io[wid];
-            uint8_t* tmp = (uint8_t*)_aligned_malloc((size_t)V8_EXP_STRIDE, 4096);
+            uint8_t* tmp = (uint8_t*)_aligned_malloc((size_t)estr, 4096);
             #pragma omp for schedule(dynamic, 8)
             for (int rs = 0; rs < n_r; ++rs) {
                 int i = n_v + rs;
@@ -2618,7 +2735,7 @@ EXPORT int hydra7_prewarm_hot_cache(void* h, const char* path) {
                 SetFilePointerEx(hr, li, nullptr, FILE_BEGIN);
                 DWORD got = 0;
                 if (!ReadFile(hr, tmp, sz, &got, nullptr) || got != sz) continue;
-                memcpy(eng->h_ram_pool + (size_t)rs * V8_EXP_STRIDE, tmp, sz);
+                memcpy(eng->h_ram_pool + (size_t)rs * estr, tmp, sz);
                 eng->exp_freq[gid] = std::max(1u, freqs[gid]);
                 eng->exp_ts[gid] = (uint64_t)(tot - i);
                 eng->ram_owner[rs] = gid; eng->exp_tier[gid] = 2; eng->exp_slot[gid] = rs;

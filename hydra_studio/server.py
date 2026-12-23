@@ -33,7 +33,8 @@ tunnel = CloudTunnelManager(port=8765)
 
 def _bg_load_engine() -> None:
     try:
-        engine.set_tail_thresh(float(cfg.get("tail_thresh", 0.11)))
+        engine.engine_profile = str(cfg.get("engine_profile", "v11"))
+        engine.set_tail_thresh(float(cfg.get("tail_thresh", 0.0)))
         engine.load()
         print(f"[HYDRA Prod] Engine ready + prefix snapshot saved in {engine.load_s:.1f}s!", flush=True)
     except Exception as e:

@@ -1,0 +1,67 @@
+{
+  "name": "HYDRA v12 (VQ512+Res1b 3.25 bpw + Sp50, th=0.0, 8K ctx)",
+  "parity_gpu_vs_cpu_cos": 0.973316,
+  "parity_top1_match": false,
+  "load_s": 25.41,
+  "vram_gib": 3.09,
+  "ram_gib": 3.5,
+  "t1_slots": 1250,
+  "t2_slots": 2877,
+  "ppl_sp50": 14.5681,
+  "ppl_dense": 14.9634,
+  "coding_pass": "5/6",
+  "avg_decode_tps": 4.8,
+  "t1_pct": 57.3,
+  "t2_pct": 32.8,
+  "t3_pct": 9.9,
+  "tasks": [
+    {
+      "id": "C1_lru_cache",
+      "pass": true,
+      "tps": 5.09,
+      "ttft_s": 11.04,
+      "tokens": 363,
+      "err": ""
+    },
+    {
+      "id": "C2_merge_intervals",
+      "pass": true,
+      "tps": 5.19,
+      "ttft_s": 8.82,
+      "tokens": 125,
+      "err": ""
+    },
+    {
+      "id": "C3_dijkstra",
+      "pass": true,
+      "tps": 5.12,
+      "ttft_s": 12.79,
+      "tokens": 236,
+      "err": ""
+    },
+    {
+      "id": "C4_eval_rpn",
+      "pass": false,
+      "tps": 4.99,
+      "ttft_s": 8.87,
+      "tokens": 420,
+      "err": "Traceback (most recent call last):\n  File \"C:\\Users\\minhp\\AppData\\Local\\Temp\\tmp27lqgs1q.py\", line 19, in <module>\n    assert eval_rpn(['4','13','5','/','+']) == 6\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Users\\minhp\\AppData\\L"
+    },
+    {
+      "id": "C5_edit_distance",
+      "pass": true,
+      "tps": 4.79,
+      "ttft_s": 8.24,
+      "tokens": 390,
+      "err": ""
+    },
+    {
+      "id": "C6_toposort",
+      "pass": true,
+      "tps": 3.65,
+      "ttft_s": 12.63,
+      "tokens": 328,
+      "err": ""
+    }
+  ]
+}

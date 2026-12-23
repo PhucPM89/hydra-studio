@@ -274,13 +274,15 @@ class Hydra7ChatSession:
         self.system_prompt = system_prompt
         self.rng = np.random.default_rng()
 
-        if mode == "v8":
-            exp_bin = manifest["experts_v8_bin"]
-            # T1 = 1960 slots (~3.09 GiB VRAM, 0% WDDM spill); auto-size T2 RAM to prevent Windows pagefile trim!
+        if mode in ("v8", "v12"):
+            v12_p = manifest.get("experts_v12_bin", "")
+            use_v12 = bool(mode == "v12" and v12_p and Path(v12_p).exists())
+            exp_bin = v12_p if use_v12 else manifest["experts_v8_bin"]
+            # WDDM-safe ~3.09 GiB VRAM (0% spill); auto-size T2 RAM to prevent Windows pagefile trim!
             avail_gb = psutil.virtual_memory().available / (1024 ** 3)
-            budget_gb = max(1.6, min(4.0, avail_gb - 2.0))
-            vram_a, vram_b = 1960, 0
-            ram_a, ram_b = int(budget_gb * (1024 ** 3) / 860160), 0
+            budget_gb = max(1.6, min(4.2, avail_gb - 2.0))
+            vram_a, vram_b = (1250 if use_v12 else 1960), 0
+            ram_a, ram_b = int(budget_gb * (1024 ** 3) / (1277952 if use_v12 else 860160)), 0
         else:
             exp_bin = manifest["experts_bin"]
             vram_a, vram_b, ram_a, ram_b = 250, 82, 2050, 640

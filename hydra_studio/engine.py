@@ -176,6 +176,8 @@ class HydraAgentEngine:
         self.lib = None
         self.h = None
         self.has_mtp = False
+        self.engine_profile = "v11"
+        self.engine_version = "v11.4"
         self.logits_batch = np.empty((4, VOCAB_SIZE), dtype=np.float32)
         self.p_l0 = self.logits_batch[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.p_lb = self.logits_batch.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
@@ -194,15 +196,26 @@ class HydraAgentEngine:
                 return
             t0 = time.perf_counter()
             self.lib = load_hydra_dll("v8")
+            # Default: HYDRA v11.4 (2.19 bpw, 66.9% in-mem -> 16.6 tok/s on 16GB RAM).
+            # Opt-in:  HYDRA v12   (3.25 bpw VQ512+Res1b, PPL 14.57, best on >=24GB RAM or max precision).
+            v12_path = self.manifest.get("experts_v12_bin", "")
+            use_v12 = bool(self.engine_profile == "v12" and v12_path and Path(v12_path).exists())
+            exp_path = v12_path if use_v12 else self.manifest["experts_v8_bin"]
+            exp_stride = 1277952 if use_v12 else 860160
+            self.engine_version = "v12" if use_v12 else "v11.4"
+
             # FP16 GQA KV Cache doubles context to 8192 in the EXACT SAME 3.09 GiB VRAM!
-            vram_a = 1860 if self.max_ctx >= 4096 else 1960
+            if use_v12:
+                vram_a = 1250 if self.max_ctx >= 4096 else 1320
+            else:
+                vram_a = 1860 if self.max_ctx >= 4096 else 1960
             avail_gb = psutil.virtual_memory().available / (1024 ** 3)
-            budget_gb = max(0.6, min(4.0, avail_gb - 1.8))
-            ram_a = int(budget_gb * (1024 ** 3) / 860160)
+            budget_gb = max(0.6, min(4.2, avail_gb - 1.8))
+            ram_a = int(budget_gb * (1024 ** 3) / exp_stride)
 
             self.h = self.lib.hydra7_load(
                 self.manifest["core_bin"].encode("utf-8"),
-                self.manifest["experts_v8_bin"].encode("utf-8"),
+                exp_path.encode("utf-8"),
                 self.manifest["ple_gguf"].encode("utf-8"),
                 self.max_ctx,
                 vram_a, 0,
@@ -260,6 +273,7 @@ class HydraAgentEngine:
         tot = max(1, st.tier1_vram_hits + st.tier2_ram_hits + st.tier3_nvme_misses)
         return {
             "loaded": True,
+            "engine_version": self.engine_version,
             "load_s": round(self.load_s, 1),
             "vram_gb": round(st.vram_bytes / (1024 ** 3), 2),
             "ram_gb": round(self.proc.memory_info().rss / (1024 ** 3), 2),
@@ -374,7 +388,7 @@ class HydraAgentEngine:
         return "<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n"
 
     def _snap_disk_path(self, key: str, sys_str: str) -> Path:
-        h = hashlib.sha256(f"f16kv_v2|{self.max_ctx}|{self.tail_thresh:.2f}|{key}|{sys_str}".encode("utf-8")).hexdigest()[:12]
+        h = hashlib.sha256(f"{self.engine_version}|f16kv_v2|{self.max_ctx}|{self.tail_thresh:.2f}|{key}|{sys_str}".encode("utf-8")).hexdigest()[:12]
         d = APP_DATA_DIR / "snaps"
         d.mkdir(parents=True, exist_ok=True)
         return d / f"prefix_{key.replace(':', '_')}_{h}.snap"

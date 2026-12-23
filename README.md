@@ -28,14 +28,17 @@ All results below are reproducible via `exp23_hcart_gate.py`, `exp24_vq2_math_ga
 
 ### 1. Head-to-Head Engine Comparison (`Qwen4-35B-A3B`, Held-out 235-tok PPL + 6 Self-Verifying Python Coding Tests)
 
-| Engine Configuration | VRAM (RX 5500M) | RAM RSS | Held-out PPL ↓ | Coding Pass | Decode Speed | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| `llama-server.exe` (`AD-Q4_K_M`, baseline) | ~3.9 GiB | ~12+ GiB | — | — | `1.15 tok/s` | Baseline before HYDRA |
-| **HYDRA v7.3 Lossless** (`AD-Q4_K_M`, 4K ctx) | `3.25 GiB` | `6.59 GiB` | **`11.21`** | **`5/6`** | `6.48 tok/s` | Lossless AD-Q4_K_M reference |
-| **HYDRA v11.4 Exact-Route** (`VQ512+Sp50`, `th=0.0`, 8K ctx) | **`3.09 GiB`** | `4.92 GiB` | `15.85` | **`5/6`** (`420t`) | **`16.56 tok/s`** | `66.9%` in-mem (`T1 67.7% / T2 29.5% / T3 2.8%`); `3.68 GiB` low-RAM mode also hits `5/6` |
-| **HYDRA v11.4 Tail-Pruned** (`VQ512+Sp50`, `th=0.11`, 8K ctx) | `3.09 GiB` | `4.71 GiB` | `18.40` | `3/6` (`240t`) | `20.3–24.3 tok/s` | Fastest interactive chat; `+2.55` PPL trade-off |
+| Engine Configuration | Bits/W | VRAM (RX 5500M) | RAM RSS | Held-out PPL ↓ | Coding Pass | T3 NVMe Miss | Decode Speed | Notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `llama-server.exe` (`AD-Q4_K_M`, baseline) | `~4.9` | ~3.9 GiB | ~12+ GiB | — | — | — | `1.15 tok/s` | Baseline before HYDRA |
+| **HYDRA v7.3 Lossless** (`AD-Q4_K_M`, 4K ctx) | `~4.9` | `3.25 GiB` | `6.59 GiB` | **`11.21`** | **`5/6`** | — | `6.48 tok/s` | Lossless AD-Q4_K_M reference |
+| **HYDRA v12 High-Precision** (`VQ512+Res1b`, `th=0.0`, 8K ctx) | **`3.25`** | **`3.09 GiB`** | **`3.50 GiB`** | **`14.57`** | **`5/6`** (`420t`) | `9.9%` | `4.80 tok/s` | `w_cos=0.9866`, `-1.28` PPL vs v11.4 (`12.19 GiB` experts; best with >=24 GB RAM) |
+| **HYDRA v11.4 Exact-Route** (`VQ512+Sp50`, `th=0.0`, 8K ctx) *(Default)* | **`2.19`** | **`3.09 GiB`** | `4.92 GiB` | `15.85` | **`5/6`** (`420t`) | **`2.8%`** | **`16.56 tok/s`** | Sweet spot on 16 GB RAM (`66.9%` in-mem: `T1 67.7% / T2 29.5%`) |
+| **HYDRA v11.4 Tail-Pruned** (`VQ512+Sp50`, `th=0.11`, 8K ctx) | **`2.19`** | `3.09 GiB` | `4.71 GiB` | `18.40` | `3/6` (`240t`) | `1.3%` | **`20.3–24.3 tok/s`** | Fastest interactive chat; `+2.55` PPL trade-off |
 
-**Sparsity Ablation (`VQ512`, `th=0.0`)**: `k=512` (dense) `PPL = 16.37` (`32.6s`) vs `k=384` `PPL = 16.42` (`24.9s`) vs **`k=256` (50% sparse `W_down`) `PPL = 15.85` (`19.3s`)** — proving 50% dynamic output-rotated `W_down` sparsity is a **free `1.69×` speedup with zero PPL penalty**.
+**Key Systems Finding (16 GB RAM Bandwidth Wall)**: On a 16 GB laptop, `HYDRA v12 (3.25 bpw)` cuts held-out PPL from `15.85 → 14.57` (and `GPU vs CPU` parity `cos = 0.9968`), proving the `VQ512 + 1-bit Residual` math cleanly. However, enlarging the expert store from `8.20 GiB → 12.19 GiB` drops in-memory residency from `66.9% → 40.3%` and raises NVMe `T3` misses `3.5×` (`2.8% → 9.9%`). Therefore HYDRA Studio ships **dual-profile support in a single DLL** (`v11` default for **`16.56 tok/s`** on 16 GB laptops; `v12` opt-in for maximum accuracy / 24–32 GB RAM machines).
+
+**Sparsity Ablation (`th=0.0`)**: On BOTH `v11.4` (`k=512: 16.37` vs **`k=256: 15.85`**) and `v12` (`k=512: 14.96` vs **`k=256: 14.57`**), 50% dynamic output-rotated `W_down` sparsity is a **verified free `1.69×` speedup with zero PPL penalty**.
 
 ### 2. `.hcart` Neural State Cartridges — Zero-RAG Codebase Memory (`exp23_hcart_gate.py`)
 

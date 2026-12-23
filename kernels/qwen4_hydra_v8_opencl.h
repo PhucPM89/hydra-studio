@@ -625,6 +625,212 @@ __kernel void moe_v8_down_sparse_batch(
 }
 )CL";
 
+static const char* QWEN4_HYDRA_CL_V12_PART8 = R"CL(
+// ----------------------------------------------------------------------------
+// 14b. HYDRA v12 (3.25 bpw = Sign8+VQ512 + 1-Bit Residual Sign, 104 B/block)
+//      Fuses (d*cb + +-r) ONCE into wgl/wgh -> 0 extra ops per token in batch!
+// ----------------------------------------------------------------------------
+__kernel void moe_v12_gate_up_batch(
+    __global const uchar* pool,
+    __global const uchar* cb512,
+    __global const int* meta,
+    __global const float* x_rot_batch,
+    __global float* h_mid_batch)
+{
+    const int n_u_t1 = meta[417];
+    const int wg_row0 = get_group_id(0) * 8;
+    if (wg_row0 >= n_u_t1 * 512) return;
+
+    const int lid  = get_local_id(0);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+
+    __local float cb_f32[4096];
+    for (int i = lid; i < 4096; i += 256) cb_f32[i] = (float)cb512[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int g_row = wg_row0 + wave;
+    if (g_row >= n_u_t1 * 512) return;
+
+    const int u_idx = g_row >> 9;
+    const int row   = g_row & 511;
+    const int nt    = meta[128 + u_idx];
+    const int t0    = meta[160 + u_idx * 4 + 0];
+    const int t1    = (nt > 1) ? meta[160 + u_idx * 4 + 1] : t0;
+    const int t2    = (nt > 2) ? meta[160 + u_idx * 4 + 2] : t0;
+    const int t3    = (nt > 3) ? meta[160 + u_idx * 4 + 3] : t0;
+
+    const ulong slot_off = (ulong)meta[96 + u_idx] * 1277952ul;
+    __global const uchar* gp = pool + slot_off + (ulong)row * 832ul;
+    __global const uchar* up = gp + 425984ul;
+
+    __global const float4* xp0 = (__global const float4*)(x_rot_batch + (ulong)t0 * 2048ul);
+    __global const float4* xp1 = (__global const float4*)(x_rot_batch + (ulong)t1 * 2048ul);
+    __global const float4* xp2 = (__global const float4*)(x_rot_batch + (ulong)t2 * 2048ul);
+    __global const float4* xp3 = (__global const float4*)(x_rot_batch + (ulong)t3 * 2048ul);
+    __local const float4* cb4  = (__local const float4*)cb_f32;
+
+    const int hi_byte = lane >> 3;
+    const int hi_bit  = lane & 7;
+
+    float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
+    float ua0 = 0.0f, ua1 = 0.0f, ua2 = 0.0f, ua3 = 0.0f;
+
+    for (int b = 0; b < 8; ++b) {
+        __global const uchar* gb = gp + b * 104;
+        __global const uchar* ub = up + b * 104;
+        const int x4i = b * 64 + lane * 2;
+
+        float dg  = vload_half(0, (__global const half*)gb) * 0.03125f;
+        float rg  = vload_half(1, (__global const half*)gb);
+        uint  sg  = (uint)gb[4 + lane];
+        int   ig  = (int)gb[36 + lane] | (((gb[68 + hi_byte] >> hi_bit) & 1) << 8);
+        uint  rsg = (uint)gb[72 + lane];
+        uint4 mgl  = (uint4)((sg  & 1u) << 31, (sg  & 2u) << 30, (sg  & 4u) << 29, (sg  & 8u) << 28);
+        uint4 mgh  = (uint4)((sg  & 16u) << 27, (sg & 32u) << 26, (sg & 64u) << 25, (sg & 128u) << 24);
+        uint4 mrgl = (uint4)((rsg & 1u) << 31, (rsg & 2u) << 30, (rsg & 4u) << 29, (rsg & 8u) << 28);
+        uint4 mrgh = (uint4)((rsg & 16u) << 27, (rsg & 32u) << 26, (rsg & 64u) << 25, (rsg & 128u) << 24);
+        uint4 rg_u = as_uint4((float4)(rg));
+        float4 wgl = fma(as_float4(as_uint4(cb4[ig * 2 + 0]) ^ mgl), (float4)(dg), as_float4(rg_u ^ mrgl));
+        float4 wgh = fma(as_float4(as_uint4(cb4[ig * 2 + 1]) ^ mgh), (float4)(dg), as_float4(rg_u ^ mrgh));
+
+        float du  = vload_half(0, (__global const half*)ub) * 0.03125f;
+        float ru_ = vload_half(1, (__global const half*)ub);
+        uint  su  = (uint)ub[4 + lane];
+        int   iu  = (int)ub[36 + lane] | (((ub[68 + hi_byte] >> hi_bit) & 1) << 8);
+        uint  rsu = (uint)ub[72 + lane];
+        uint4 mul  = (uint4)((su  & 1u) << 31, (su  & 2u) << 30, (su  & 4u) << 29, (su  & 8u) << 28);
+        uint4 muh  = (uint4)((su  & 16u) << 27, (su & 32u) << 26, (su & 64u) << 25, (su & 128u) << 24);
+        uint4 mrul = (uint4)((rsu & 1u) << 31, (rsu & 2u) << 30, (rsu & 4u) << 29, (rsu & 8u) << 28);
+        uint4 mruh = (uint4)((rsu & 16u) << 27, (rsu & 32u) << 26, (rsu & 64u) << 25, (rsu & 128u) << 24);
+        uint4 ru_u = as_uint4((float4)(ru_));
+        float4 wul = fma(as_float4(as_uint4(cb4[iu * 2 + 0]) ^ mul), (float4)(du), as_float4(ru_u ^ mrul));
+        float4 wuh = fma(as_float4(as_uint4(cb4[iu * 2 + 1]) ^ muh), (float4)(du), as_float4(ru_u ^ mruh));
+
+        float4 x0l = xp0[x4i + 0], x0h = xp0[x4i + 1];
+        ga0 += dot(wgl, x0l) + dot(wgh, x0h);
+        ua0 += dot(wul, x0l) + dot(wuh, x0h);
+
+        if (nt > 1) {
+            float4 x1l = xp1[x4i + 0], x1h = xp1[x4i + 1];
+            ga1 += dot(wgl, x1l) + dot(wgh, x1h);
+            ua1 += dot(wul, x1l) + dot(wuh, x1h);
+        }
+        if (nt > 2) {
+            float4 x2l = xp2[x4i + 0], x2h = xp2[x4i + 1];
+            ga2 += dot(wgl, x2l) + dot(wgh, x2h);
+            ua2 += dot(wul, x2l) + dot(wuh, x2h);
+        }
+        if (nt > 3) {
+            float4 x3l = xp3[x4i + 0], x3h = xp3[x4i + 1];
+            ga3 += dot(wgl, x3l) + dot(wgh, x3h);
+            ua3 += dot(wul, x3l) + dot(wuh, x3h);
+        }
+    }
+
+    __local float rg[8][32];
+    __local float ru[8][32];
+    float gv0 = wave32_reduce(rg[wave], lane, ga0);
+    float uv0 = wave32_reduce(ru[wave], lane, ua0);
+    if (lane == 0) h_mid_batch[meta[288 + u_idx * 4 + 0] * 512 + row] = silu_f(gv0) * uv0;
+    if (nt > 1) {
+        float gv1 = wave32_reduce(rg[wave], lane, ga1);
+        float uv1 = wave32_reduce(ru[wave], lane, ua1);
+        if (lane == 0) h_mid_batch[meta[288 + u_idx * 4 + 1] * 512 + row] = silu_f(gv1) * uv1;
+    }
+    if (nt > 2) {
+        float gv2 = wave32_reduce(rg[wave], lane, ga2);
+        float uv2 = wave32_reduce(ru[wave], lane, ua2);
+        if (lane == 0) h_mid_batch[meta[288 + u_idx * 4 + 2] * 512 + row] = silu_f(gv2) * uv2;
+    }
+    if (nt > 3) {
+        float gv3 = wave32_reduce(rg[wave], lane, ga3);
+        float uv3 = wave32_reduce(ru[wave], lane, ua3);
+        if (lane == 0) h_mid_batch[meta[288 + u_idx * 4 + 3] * 512 + row] = silu_f(gv3) * uv3;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 14c. HYDRA v12 4-Neuron LDS-Burst Sparse W_down (416 B burst = 2 loads/thread!)
+// ----------------------------------------------------------------------------
+__kernel void moe_v12_down_sparse_batch(
+    __global const uchar* pool,
+    __global const uchar* cb512,
+    __global const int* meta,
+    __global const int* act_idx,
+    __global const float* act_val,
+    __global const int* act_cnt,
+    __global float* moe_rot_parts)
+{
+    const int gid = get_group_id(0);
+    const int j   = gid >> 3;
+    if (j >= meta[416]) return;
+
+    const int b   = gid & 7;
+    const int lid = get_local_id(0);
+
+    __local float cb_f32[4096];
+    for (int i = lid; i < 4096; i += 256) cb_f32[i] = (float)cb512[i];
+
+    const int cnt   = act_cnt[j];
+    const int abase = j * 512;
+    __local int   s_idx[512];
+    __local float s_val[512];
+    for (int a = lid; a < cnt; a += 256) {
+        s_idx[a] = act_idx[abase + a];
+        s_val[a] = act_val[abase + a];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const ulong exp_down = (ulong)meta[j] * 1277952ul + 851968ul + (ulong)b * 104ul;
+    const int g       = lid >> 3;
+    const int k       = lid & 7;
+    const int hi_byte = g >> 3;
+    const int hi_bit  = g & 7;
+    const uint k_shl  = (uint)(31 - k);
+    const uint k_mask = 1u << k;
+
+    const int b_ni  = (lid < 104) ? 0 : 1;
+    const int b_off = lid - b_ni * 104;
+
+    __local uchar blk_lds[4][104];
+    float acc = 0.0f;
+
+    for (int a0 = 0; a0 < cnt; a0 += 4) {
+        const int n_cur = min(4, cnt - a0);
+        if (lid < 208) {
+            if (b_ni < n_cur) {
+                int r0 = s_idx[a0 + b_ni];
+                blk_lds[b_ni][b_off] = pool[exp_down + (ulong)r0 * 832ul + (ulong)b_off];
+            }
+            if (b_ni + 2 < n_cur) {
+                int r1 = s_idx[a0 + b_ni + 2];
+                blk_lds[b_ni + 2][b_off] = pool[exp_down + (ulong)r1 * 832ul + (ulong)b_off];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < n_cur) {
+                __local const uchar* bp = blk_lds[t];
+                float d  = vload_half(0, (__local const half*)bp) * 0.03125f;
+                float r  = vload_half(1, (__local const half*)bp);
+                uint sb  = (uint)bp[4 + g];
+                int idx  = (int)bp[36 + g] | (((bp[68 + hi_byte] >> hi_bit) & 1) << 8);
+                uint rsb = (uint)bp[72 + g];
+                float wv = fma(as_float(as_uint(cb_f32[(idx << 3) + k]) ^ ((sb & k_mask) << k_shl)), d,
+                               as_float(as_uint(r) ^ ((rsb & k_mask) << k_shl)));
+                acc      = fma(s_val[a0 + t], wv, acc);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    moe_rot_parts[(ulong)j * 2048ul + (ulong)(b * 256 + lid)] = acc;
+}
+)CL";
+
 static const char* QWEN4_HYDRA_CL_V8_PART6 = R"CL(
 // ----------------------------------------------------------------------------
 // 15. Split-SoA Q4_0 Batched GEMM with Tiled 32KB-Safe LDS X-Caching (ANY B<=4, ANY K!)

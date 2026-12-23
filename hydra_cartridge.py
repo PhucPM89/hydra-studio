@@ -30,14 +30,16 @@ def _boot_engine(max_ctx: int = 8192):
     tok = Tokenizer.from_file(str(Path(manifest["tokenizer_dir"]) / "tokenizer.json"))
     lib = load_hydra_dll("v8")
     avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+    exp_p = manifest["experts_v8_bin"]
+    vram_a = 1860
     ram_a = int(max(1.0, min(4.0, avail_gb - 1.8)) * (1024 ** 3) / 860160)
     t0 = time.perf_counter()
     h = lib.hydra7_load(
         manifest["core_bin"].encode(),
-        manifest["experts_v8_bin"].encode(),
+        exp_p.encode(),
         manifest["ple_gguf"].encode(),
         max_ctx,
-        1860,
+        vram_a,
         0,
         ram_a,
         0,
