@@ -6,17 +6,17 @@
 
 ## Highlights
 
-### 1. HYDRA v13 Inference Engine (`kernels/`)
+### 1. HYDRA v14 Inference Engine (`kernels/`)
 - **Zero-SDK Direct OpenCL RDNA1 Wave32**: loads `OpenCL.dll` directly via `LoadLibraryA`, isolates the discrete GPU (`CL_DEVICE_HOST_UNIFIED_MEMORY == 0`) so integrated Vega 8 stays at `0%`.
 - **3-Tier Exclusive Memory Pool**:
   - **T1 (RX 5500M 4 GB GDDR6 — hard-capped at `~3.10 GiB`)**: Q4_0 Core + Q4_0 LM-Head + 1,730 hot VQ512 experts + **Q8-Key / Q4-Value Quantized GQA KV-Cache (`32,768` context — `4×` larger than FP16 8K inside the exact same 3.10 GiB VRAM!)**.
   - **T2 (DDR4 RAM — auto-sized below Windows trim threshold)**: warm expert pool with lock-free 8-core Zen 3 AVX2 + F16C kernels.
   - **T3 (NVMe SSD)**: `4x` independent `FILE_FLAG_NO_BUFFERING` handles bypassing Windows Page Cache.
 - **Sign8 + VQ512 (2.19 bpw) + 50% Dynamic Sparse `W_down`**: compresses 10,240 experts from `19.08 GiB` down to `8.20 GiB` (`w_cos = 0.9595`), with optional **HYDRA v12 (`3.25 bpw` + 1-bit Residual Sign, `w_cos = 0.9866`)** and **`HYDRA_CORE_Q8=1`** high-precision toggles in the same DLL.
-- **1-Barrier Double-Buffered Wave32 Flash-GQA (`gqa_attn_sigmoid_gate_batch_q84`)**: `2.46×` smaller KV footprint (`544 B/tok` Q8 K + `288 B/tok` Q4 V), **`0%` PPL loss** (`16.33` vs FP16 `16.42`), and **`13.3%` faster** than FP16 GQA.
+- **Split-K GQA-Grouped FlashDecoding (`gqa_flash_splitk_stage1/2_q84`, active at `pos >= 1024`, `B <= 4`)**: `1` workgroup processes all `8` query heads sharing `1` KV head simultaneously (`8×` less KV bandwidth) and splits `t` into up to `32` partitions to saturate all `22` RDNA1 CUs — cutting `32K` GQA overhead **`7.3×`** (`+415 ms → +57 ms`) and speeding up end-to-end `32K` decode **`2.02×`** (`686.5 ms → 340.5 ms`, `cos = 0.9970`, exact Top-1). Short contexts (`< 1024`) stay on the low-overhead single-kernel `gqa_attn_sigmoid_gate_batch_q84`.
 - **Zero-Bubble GPU-Dispatched `T1_MoE`**: 32-WG/tok GPU Q8 router (`0.34 ms`) + GPU-side `router_top8_build_t1_meta` + 32 KB-safe tiled LDS `gemm_q4_soa_batch_lds`.
 - **Tier-Aware Routing (`th = 0.0` default, optional `th = 0.11`)**: exact Top-8 routing by default for lowest perplexity, with optional tail-expert pruning for maximum decode throughput.
-- **`.hcart` v2 Neural State Cartridges (`HYDSNAP3`, `hydra_studio/cartridge.py`, `hydra_cartridge.py`)**: bake an entire codebase (up to **`24,000` tokens**) ONCE into a single portable `HCART001` file (`30 DeltaNet + 10 Q8K/Q4V GQA`), cold-load `13,934 tokens` (`184.9 MiB`) from NVMe in **`154.7 ms`** and mount into RX 5500M in **`64.5 ms`** (**0% RAG**, exact verbatim 20/20 symbol recall across 13.9K tokens).
+- **Churn-Sorted Incremental `.hcart` v2 Neural State Cartridges (`HYDSNAP3`, `hydra_studio/cartridge.py`, `hydra_cartridge.py`)**: orders stable/cold files first (`git log` churn + mtime) and frequently-edited hot files last, saves a `75%` cold-prefix base checkpoint, and refreshes modified projects **`3.88×` faster** (`344.7 s → 88.9 s`, reusing `2,878 / 4,002` cold tokens in `~65 ms`). Cold-loads `13,934` tokens (`184.9 MiB`) from NVMe in **`154.7 ms`** and mounts into RX 5500M in **`64.5 ms`** (**0% RAG**, verbatim recall of both cold and freshly edited code).
 - **SSD & RAM Prefix State Snapshots (`HYDSNAP3`)**: persists pre-prefilled system+tools KV/DeltaNet state to NVMe (`~22s` cold boot vs `45.7s`), restores in `~12 ms` per new thread (`TTFT 0.33–0.65s`).
 - **Hybrid Suffix-Ngram + MTP (`blk.40`) Speculative Decoding**: `100%` bit-exact verification batching (`16.56–24.34 tok/s` idle RX 5500M; `~12.4–13.2 tok/s` even while gaming).
 - **Lossless fallback preserved**: `kernels/qwen4_moe_hydra.cpp` (`AD-Q4_K_M`, `--mode v7`).
@@ -70,6 +70,27 @@ python hydra_cartridge.py ask my_project.hcart "Explain the auth middleware and 
 | **`VQ512 + 4-bit Radial Gain`** (dense) | `2.69` | `10.08 GiB` | `0.97089` | `0.97099` | `12.41` | Strong dense Pareto point (`+1.41 dB`) |
 | **`VQ512 + 1-bit Residual Sign`** (dense) | `3.25` | `12.19 GiB` | **`0.98647`** | **`0.98635`** | **`15.69`** | **HYDRA v12 target**: **`+4.69 dB` SNR**, 100% bit-parallel XOR |
 | `VQ512 + 2-bit Residual` (dense) | `4.25` | `15.94 GiB` | `0.99521` | `0.99520` | `20.17` | Near-FP16 ceiling |
+
+### 4. HYDRA v14: Split-K GQA-Grouped FlashDecoding & Incremental `.hcart` Delta-Bake (`exp28_v14_flash_gqa_gate.py`, `exp29_incremental_hcart_test.py`)
+
+Measured with `Q8-K / Q4-V` KV-cache (`32,768` ctx) on RX 5500M 4 GB (`22 CUs`). Parity check across 384 deterministic tokens (`vram_slots=0`): **`cos = 0.9970439`**, **`top1` exact match = `True`**.
+
+| Context Length | v13 Serial GQA (`B=1`) | **v14 Split-K Flash GQA (`B=1`)** | Speedup (`B=1`) | v13 Serial (`B=2`) | **v14 Split-K (`B=2`)** | Active Path (`v14` DLL) |
+|---:|---:|---:|---:|---:|---:|---|
+| `512` | **`271.8 ms`** | `327.1 ms` | `0.83×` | **`302.4 ms`** | `364.5 ms` | Serial (threshold `>= 1024`) |
+| `4,096` | `369.5 ms` | **`283.4 ms`** | **`1.30×`** | `382.1 ms` | **`342.1 ms`** | Split-K Flash |
+| `8,192` | `332.2 ms` | **`268.1 ms`** | **`1.24×`** | **`365.8 ms`** | `369.2 ms` | Split-K Flash |
+| `14,000` | `384.3 ms` | **`315.3 ms`** | **`1.22×`** | `494.3 ms` | **`380.4 ms`** | Split-K Flash |
+| `24,000` | `576.6 ms` | **`313.9 ms`** | **`1.84×`** | `616.0 ms` | **`409.9 ms`** | Split-K Flash |
+| **`32,000`** | `686.5 ms` | **`340.5 ms`** | **`2.02×`** (`7.3×` GQA*) | `694.7 ms` | **`430.9 ms`** | Split-K Flash |
+
+*\*End-to-end delta from `512 → 32,000` tokens drops from **`+415 ms`** (serial) to **`+57 ms`** (Split-K Flash) — a **`7.3×` speedup** in GQA attention overhead at 32K. (Discontinuous position jumps in `exp28` trigger cold `T3` expert misses on every step; warm steady-state decode remains `~16.56 tok/s`.)*
+
+**Churn-Sorted Incremental `.hcart` Delta-Bake (`exp29_incremental_hcart.json`)**:
+- 4-file repo (`4,002` tokens, 3 cold files + 1 freshly edited hot file `z_feature.py`):
+  - Full bake (cold base checkpoint saved at ~75%): **`344.73 s`** (`98.1 MiB`)
+  - Incremental Delta-Refresh after editing `z_feature.py`: **`88.93 s`** (**`3.88×` faster**, reused **`2,878 / 4,002`** cold tokens in `~65 ms`)
+  - Mount time: **`29.9 ms`** · Verified verbatim recall: **hot edit (`OMEGA_QUANTUM_99`, `64`) = `True`** and **cold base (`.hydra_studio`) = `True`**
 
 ### 2. HYDRA IDE — Desktop & Cloud AI Agent (`hydra_studio/`)
 - **VS Code-Style 3-Pane Resizable Desktop App** (`hydra_desktop.py`, `HYDRA_Desktop.vbs` silent launcher):

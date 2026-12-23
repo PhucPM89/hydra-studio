@@ -1,0 +1,13 @@
+{
+  "n_tokens": 4002,
+  "reused_cold_tokens": 2878,
+  "recomputed_hot_tokens": 1124,
+  "full_bake_s": 344.73,
+  "incremental_refresh_s": 88.93,
+  "refresh_speedup_x": 3.88,
+  "mount_ms": 29.9,
+  "decode_tps": 4.17,
+  "hot_edit_recalled": true,
+  "cold_base_recalled": true,
+  "sample_answer": "- `z_feature.py`: `RELEASE_CODENAME = \"OMEGA_QUANTUM_99\"`, `MAX_BATCH_WORKERS = 64`\n- `config.py`: `APP_DATA_DIR = (Path.home() / \".hydra_studio\").resolve()` → `~/.hydra_studio`"
+}

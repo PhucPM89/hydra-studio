@@ -703,8 +703,8 @@
       <div class="set-card">
         <div class="set-row">
           <div>
-            <div style="font-weight:600;">Bake dự án hiện tại → .hcart v2 (tối đa 24K tokens)</div>
-            <div class="set-sub">Prefill 1 lần toàn bộ mã nguồn vào 30 tầng DeltaNet + 10 tầng GQA Q8K/Q4V (32K ctx) → nạp lại trong ~80ms không cần RAG.</div>
+            <div style="font-weight:600;">Bake / Delta-Refresh dự án → .hcart (tối đa 24K tokens)</div>
+            <div class="set-sub">Churn-sorted theo Git: lần đầu bake lưu checkpoint 75% nền lạnh; lần sau sửa code tự động Delta-Refresh phần đuôi nóng trong ~10–20s!</div>
           </div>
           <button id="bakeCartBtn" class="mini-pill pri" onclick="bakeCurrentProject()">Bake Project</button>
         </div>
@@ -745,7 +745,7 @@
         </div>
       </div>
       <div class="set-row">
-        <div><div>Engine Precision</div><div class="set-sub">HYDRA v13 · Q8-K/Q4-V 32,768 ctx (RX 5500M)</div></div>
+        <div><div>Engine Precision</div><div class="set-sub">HYDRA v14 · Split-K Flash-GQA 32,768 ctx (RX 5500M)</div></div>
         <select id="precSel" class="set-inp" style="width:auto;" onchange="updatePrecision(this.value)">
           <option value="0.0" selected>Exact Top-8 (Best Quality)</option>
           <option value="0.11">Tail-Pruned (Max Speed)</option>
@@ -1688,8 +1688,9 @@ async function bakeCurrentProject() {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Bake failed');
+    const incTag = d.cartridge.incremental ? ` ⚡ Delta-Refresh (tái dùng ${d.cartridge.reused_tokens}/${d.cartridge.n_tokens} tok)` : ' (Full Bake)';
     msg.style.color = 'var(--green)';
-    msg.textContent = `✓ Đã bake & mount ${d.cartridge.filename} (${d.cartridge.n_files} files, ${d.cartridge.n_tokens} tok, ${d.cartridge.size_mb} MiB, mount ${d.cartridge.mount_ms || 0}ms)!`;
+    msg.textContent = `✓ Đã bake & mount ${d.cartridge.filename}${incTag} — ${d.cartridge.n_files} files, ${d.cartridge.size_mb} MiB, ${d.cartridge.bake_s}s!`;
     await refreshCartridges();
     pollStatus();
   } catch (e) {

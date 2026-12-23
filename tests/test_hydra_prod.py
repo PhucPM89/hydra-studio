@@ -226,9 +226,20 @@ def test_hcart_container_and_api_safety(tmp_path: Path):
     (proj / "node_modules").mkdir()
     (proj / "node_modules" / "dep.js").write_text("x=1\n", encoding="utf-8")
     (proj / "src").mkdir()
-    (proj / "src" / "app.py").write_text("def hello(): return 'HYDRA'\n", encoding="utf-8")
+    old_f = proj / "src" / "z_stable.py"
+    old_f.write_text("def stable(): return 'COLD'\n", encoding="utf-8")
+    os.utime(old_f, (1700000000, 1700000000))
+    hot_f = proj / "src" / "app.py"
+    hot_f.write_text("def hello(): return 'HYDRA'\n", encoding="utf-8")
     found = collect_project_files(proj)
-    assert [p.name for p in found] == ["app.py"]
+    assert sorted(p.name for p in found) == ["app.py", "z_stable.py"]
+
+    # 1b) Churn/mtime sort puts older cold files BEFORE freshly edited hot files (even when reverse-alphabetical!)
+    from types import SimpleNamespace
+    from hydra_studio.cartridge import build_cartridge_prefix
+    dummy_tok = SimpleNamespace(encode=lambda s, add_special_tokens=False: SimpleNamespace(ids=list(range(max(1, len(s) // 4)))))
+    _, _, manifest = build_cartridge_prefix(proj, dummy_tok, max_tokens=4096)
+    assert [m["path"] for m in manifest] == ["src/z_stable.py", "src/app.py"]
 
     # 2) Portable HCART001 container roundtrip + cached HYDSNAP3 slice
     fake_snap = b"HYDSNAP3" + b"\x01\x02\x03\x04" * 256

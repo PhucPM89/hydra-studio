@@ -177,7 +177,7 @@ class HydraAgentEngine:
         self.h = None
         self.has_mtp = False
         self.engine_profile = "v11"
-        self.engine_version = "v13"
+        self.engine_version = "v14"
         self.logits_batch = np.empty((4, VOCAB_SIZE), dtype=np.float32)
         self.p_l0 = self.logits_batch[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.p_lb = self.logits_batch.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
@@ -202,7 +202,7 @@ class HydraAgentEngine:
             use_v12 = bool(self.engine_profile == "v12" and v12_path and Path(v12_path).exists())
             exp_path = v12_path if use_v12 else self.manifest["experts_v8_bin"]
             exp_stride = 1277952 if use_v12 else 860160
-            self.engine_version = "v12" if use_v12 else "v13"
+            self.engine_version = "v12" if use_v12 else "v14"
 
             # Q8-Key / Q4-Val GQA KV Cache enables 32,768 context inside the EXACT SAME 3.10 GiB VRAM!
             if use_v12:

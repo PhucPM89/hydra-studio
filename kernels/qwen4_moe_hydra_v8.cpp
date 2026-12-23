@@ -674,7 +674,7 @@ struct Hydra8Engine {
     cl_kernel k_mtp_prep = nullptr;
     cl_kernel k_ple_gv_b = nullptr, k_ple_conv_b = nullptr;
     cl_kernel k_gdn_conv_b = nullptr, k_gdn_l2_b = nullptr, k_gdn_step_b = nullptr, k_gdn_replay = nullptr;
-    cl_kernel k_gqa_qk_b = nullptr, k_gqa_attn_b = nullptr;
+    cl_kernel k_gqa_qk_b = nullptr, k_gqa_attn_b = nullptr, k_gqa_split1 = nullptr, k_gqa_split2 = nullptr;
     cl_kernel k_swiglu = nullptr, k_shexp_add_b = nullptr, k_vadd = nullptr, k_vzero = nullptr;
 
     std::vector<uint8_t> tok_embd_q8;
@@ -692,6 +692,8 @@ struct Hydra8Engine {
     cl_mem d_emb = nullptr, d_res_hc = nullptr, d_xn = nullptr, d_lo_inj = nullptr, d_lo_pack = nullptr, d_hc_gate = nullptr;
     cl_mem d_cur = nullptr, d_cur_rot = nullptr, d_qkvz = nullptr, d_ba = nullptr, d_conv_out = nullptr, d_attn_mid = nullptr, d_block_out = nullptr;
     cl_mem d_q_full = nullptr, d_k_raw = nullptr, d_v_raw = nullptr, d_q_out = nullptr;
+    cl_mem d_gqa_part_o = nullptr, d_gqa_part_ml = nullptr;
+    bool   use_flash_gqa = true;
     cl_mem d_ple_emb = nullptr, d_ple_key = nullptr, d_ple_val = nullptr, d_ple_kn = nullptr, d_ple_qn = nullptr, d_ple_gated = nullptr;
     cl_mem d_moe_out = nullptr, d_moe_rot = nullptr, d_moe_rot_parts = nullptr, d_cpu_moe = nullptr, d_h_mid_batch = nullptr;
     cl_mem d_router_logits = nullptr, d_router_out = nullptr, d_t1_meta = nullptr, d_mtp_slots_neg1 = nullptr;
@@ -1374,13 +1376,33 @@ struct Hydra8Engine {
                 cl.SetKernelArg(k_gqa_qk_b, 9, sizeof(float), &eps);
                 cl.EnqueueNDRangeKernel(q_comp, k_gqa_qk_b, 1, nullptr, &g_qk, &l256, 0, nullptr, nullptr);
 
-                cl.SetKernelArg(k_gqa_attn_b, 0, sizeof(cl_mem), &d_q_out);
-                cl.SetKernelArg(k_gqa_attn_b, 1, sizeof(cl_mem), &d_q_full);
-                cl.SetKernelArg(k_gqa_attn_b, 2, sizeof(cl_mem), &ly.d_k_cache);
-                cl.SetKernelArg(k_gqa_attn_b, 3, sizeof(cl_mem), &ly.d_v_cache);
-                cl.SetKernelArg(k_gqa_attn_b, 4, sizeof(cl_mem), &d_attn_mid);
-                cl.SetKernelArg(k_gqa_attn_b, 5, sizeof(int), &start_pos);
-                cl.EnqueueNDRangeKernel(q_comp, k_gqa_attn_b, 1, nullptr, &g_at, &l256, 0, nullptr, nullptr);
+                if (kv_q84 && use_flash_gqa && B <= 4 && (start_pos + B) >= 1024) {
+                    int n_sp = std::min(32, std::max(1, (start_pos + B + 255) / 256));
+                    size_t g_sp1 = (size_t)(B * 2 * n_sp) * 256;
+                    cl.SetKernelArg(k_gqa_split1, 0, sizeof(cl_mem), &d_q_out);
+                    cl.SetKernelArg(k_gqa_split1, 1, sizeof(cl_mem), &ly.d_k_cache);
+                    cl.SetKernelArg(k_gqa_split1, 2, sizeof(cl_mem), &ly.d_v_cache);
+                    cl.SetKernelArg(k_gqa_split1, 3, sizeof(cl_mem), &d_gqa_part_o);
+                    cl.SetKernelArg(k_gqa_split1, 4, sizeof(cl_mem), &d_gqa_part_ml);
+                    cl.SetKernelArg(k_gqa_split1, 5, sizeof(int), &start_pos);
+                    cl.SetKernelArg(k_gqa_split1, 6, sizeof(int), &n_sp);
+                    cl.EnqueueNDRangeKernel(q_comp, k_gqa_split1, 1, nullptr, &g_sp1, &l256, 0, nullptr, nullptr);
+
+                    cl.SetKernelArg(k_gqa_split2, 0, sizeof(cl_mem), &d_gqa_part_o);
+                    cl.SetKernelArg(k_gqa_split2, 1, sizeof(cl_mem), &d_gqa_part_ml);
+                    cl.SetKernelArg(k_gqa_split2, 2, sizeof(cl_mem), &d_q_full);
+                    cl.SetKernelArg(k_gqa_split2, 3, sizeof(cl_mem), &d_attn_mid);
+                    cl.SetKernelArg(k_gqa_split2, 4, sizeof(int), &n_sp);
+                    cl.EnqueueNDRangeKernel(q_comp, k_gqa_split2, 1, nullptr, &g_at, &l256, 0, nullptr, nullptr);
+                } else {
+                    cl.SetKernelArg(k_gqa_attn_b, 0, sizeof(cl_mem), &d_q_out);
+                    cl.SetKernelArg(k_gqa_attn_b, 1, sizeof(cl_mem), &d_q_full);
+                    cl.SetKernelArg(k_gqa_attn_b, 2, sizeof(cl_mem), &ly.d_k_cache);
+                    cl.SetKernelArg(k_gqa_attn_b, 3, sizeof(cl_mem), &ly.d_v_cache);
+                    cl.SetKernelArg(k_gqa_attn_b, 4, sizeof(cl_mem), &d_attn_mid);
+                    cl.SetKernelArg(k_gqa_attn_b, 5, sizeof(int), &start_pos);
+                    cl.EnqueueNDRangeKernel(q_comp, k_gqa_attn_b, 1, nullptr, &g_at, &l256, 0, nullptr, nullptr);
+                }
 
                 run_gemm_q8(ly.attn_output, d_attn_mid, d_block_out, 2048, 4096, B, 1.0f, 0);
                 mark_gpu(p_gqa, tp);
@@ -1822,13 +1844,33 @@ struct Hydra8Engine {
         cl.EnqueueNDRangeKernel(q_comp, k_gqa_qk_b, 1, nullptr, &g18, &l256, 0, nullptr, nullptr);
         if (!predict_token) return 0;
 
-        cl.SetKernelArg(k_gqa_attn_b, 0, sizeof(cl_mem), &d_q_out);
-        cl.SetKernelArg(k_gqa_attn_b, 1, sizeof(cl_mem), &d_q_full);
-        cl.SetKernelArg(k_gqa_attn_b, 2, sizeof(cl_mem), &mtp.d_k_cache);
-        cl.SetKernelArg(k_gqa_attn_b, 3, sizeof(cl_mem), &mtp.d_v_cache);
-        cl.SetKernelArg(k_gqa_attn_b, 4, sizeof(cl_mem), &d_attn_mid);
-        cl.SetKernelArg(k_gqa_attn_b, 5, sizeof(int), &mtp_pos);
-        cl.EnqueueNDRangeKernel(q_comp, k_gqa_attn_b, 1, nullptr, &g16, &l256, 0, nullptr, nullptr);
+        if (kv_q84 && use_flash_gqa && (mtp_pos + 1) >= 1024) {
+            int n_sp = std::min(32, std::max(1, (mtp_pos + 256) / 256));
+            size_t g_sp1 = (size_t)(2 * n_sp) * 256;
+            cl.SetKernelArg(k_gqa_split1, 0, sizeof(cl_mem), &d_q_out);
+            cl.SetKernelArg(k_gqa_split1, 1, sizeof(cl_mem), &mtp.d_k_cache);
+            cl.SetKernelArg(k_gqa_split1, 2, sizeof(cl_mem), &mtp.d_v_cache);
+            cl.SetKernelArg(k_gqa_split1, 3, sizeof(cl_mem), &d_gqa_part_o);
+            cl.SetKernelArg(k_gqa_split1, 4, sizeof(cl_mem), &d_gqa_part_ml);
+            cl.SetKernelArg(k_gqa_split1, 5, sizeof(int), &mtp_pos);
+            cl.SetKernelArg(k_gqa_split1, 6, sizeof(int), &n_sp);
+            cl.EnqueueNDRangeKernel(q_comp, k_gqa_split1, 1, nullptr, &g_sp1, &l256, 0, nullptr, nullptr);
+
+            cl.SetKernelArg(k_gqa_split2, 0, sizeof(cl_mem), &d_gqa_part_o);
+            cl.SetKernelArg(k_gqa_split2, 1, sizeof(cl_mem), &d_gqa_part_ml);
+            cl.SetKernelArg(k_gqa_split2, 2, sizeof(cl_mem), &d_q_full);
+            cl.SetKernelArg(k_gqa_split2, 3, sizeof(cl_mem), &d_attn_mid);
+            cl.SetKernelArg(k_gqa_split2, 4, sizeof(int), &n_sp);
+            cl.EnqueueNDRangeKernel(q_comp, k_gqa_split2, 1, nullptr, &g16, &l256, 0, nullptr, nullptr);
+        } else {
+            cl.SetKernelArg(k_gqa_attn_b, 0, sizeof(cl_mem), &d_q_out);
+            cl.SetKernelArg(k_gqa_attn_b, 1, sizeof(cl_mem), &d_q_full);
+            cl.SetKernelArg(k_gqa_attn_b, 2, sizeof(cl_mem), &mtp.d_k_cache);
+            cl.SetKernelArg(k_gqa_attn_b, 3, sizeof(cl_mem), &mtp.d_v_cache);
+            cl.SetKernelArg(k_gqa_attn_b, 4, sizeof(cl_mem), &d_attn_mid);
+            cl.SetKernelArg(k_gqa_attn_b, 5, sizeof(int), &mtp_pos);
+            cl.EnqueueNDRangeKernel(q_comp, k_gqa_attn_b, 1, nullptr, &g16, &l256, 0, nullptr, nullptr);
+        }
 
         run_gemm_q8(mtp.attn_output, d_attn_mid, d_block_out, 2048, 4096, 1, 1.0f, 0);
         int one = 1;
@@ -2198,9 +2240,9 @@ EXPORT void* hydra7_load(
     eng->q_comp = eng->cl.CreateCommandQueue(eng->ctx, chosen, qprop, &err);
     eng->q_dma  = eng->cl.CreateCommandQueue(eng->ctx, chosen, 0, &err);
 
-    const char* srcs[9] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7, QWEN4_HYDRA_CL_V12_PART8 };
-    size_t slens[9] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]), strlen(srcs[8]) };
-    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 9, srcs, slens, &err);
+    const char* srcs[10] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7, QWEN4_HYDRA_CL_V12_PART8, QWEN4_HYDRA_CL_V14_PART9 };
+    size_t slens[10] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]), strlen(srcs[8]), strlen(srcs[9]) };
+    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 10, srcs, slens, &err);
     err = eng->cl.BuildProgram(eng->prog, 1, &chosen, "-cl-mad-enable -cl-fast-relaxed-math", nullptr, nullptr);
     if (err != CL_SUCCESS) {
         size_t log_sz = 0; eng->cl.GetProgramBuildInfo(eng->prog, chosen, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
@@ -2240,11 +2282,14 @@ EXPORT void* hydra7_load(
     MK_K(k_gdn_step_b,    "gdn_recurrent_step_batch");
     MK_K(k_gdn_replay,    "gdn_rollback_replay");
     eng->kv_q84 = (getenv("HYDRA_KV_F16") == nullptr);
+    eng->use_flash_gqa = (getenv("HYDRA_GQA_SERIAL") == nullptr);
     eng->k_tok_bytes = eng->kv_q84 ? 544 : 1024;
     eng->v_tok_bytes = eng->kv_q84 ? 288 : 1024;
 
     MK_K(k_gqa_qk_b,      eng->kv_q84 ? "gqa_qknorm_imrope_kvwrite_batch_q84" : "gqa_qknorm_imrope_kvwrite_batch_f16");
     MK_K(k_gqa_attn_b,    eng->kv_q84 ? "gqa_attn_sigmoid_gate_batch_q84"     : "gqa_attn_sigmoid_gate_batch_f16");
+    MK_K(k_gqa_split1,    "gqa_flash_splitk_stage1_q84");
+    MK_K(k_gqa_split2,    "gqa_flash_splitk_stage2_q84");
     MK_K(k_swiglu,        "swiglu_mul");
     MK_K(k_shexp_add_b,   "shexp_gate_add_batch");
     MK_K(k_vadd,          "vec_add_inplace");
@@ -2354,6 +2399,8 @@ EXPORT void* hydra7_load(
     eng->d_k_raw       = eng->alloc_gpu(MAX_B * 512 * 4);
     eng->d_v_raw       = eng->alloc_gpu(MAX_B * 512 * 4);
     eng->d_q_out       = eng->alloc_gpu(MAX_B * 4096 * 4);
+    eng->d_gqa_part_o  = eng->alloc_gpu(MAX_B * 16 * 32 * 256 * sizeof(float));
+    eng->d_gqa_part_ml = eng->alloc_gpu(MAX_B * 16 * 32 * 2 * sizeof(float));
     eng->d_ple_emb     = eng->alloc_gpu(MAX_B * 2048 * 4);
     eng->d_ple_key     = eng->alloc_gpu(MAX_B * 8192 * 4);
     eng->d_ple_val     = eng->alloc_gpu(MAX_B * 2048 * 4);

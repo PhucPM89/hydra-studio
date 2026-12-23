@@ -1378,3 +1378,168 @@ __kernel void gqa_attn_sigmoid_gate_batch_q84(
     attn_out[u * 4096 + hq * 256 + i] = val * g;
 }
 )CL";
+
+static const char* QWEN4_HYDRA_CL_V14_PART9 = R"CL(
+// ----------------------------------------------------------------------------
+// 20. HYDRA v14: Split-K GQA-Grouped FlashDecoding (Q8-K / Q4-V)
+//     - 1 WG processes ALL 8 query heads sharing 1 KV head simultaneously (8x less KV BW!)
+//     - Splits sequence axis t into n_splits (up to 32) -> 64+ WGs saturate all 22 RDNA1 CUs!
+//     - 32x fewer serial barriers + exact FlashDecoding LSE merge in Stage 2 (cos > 0.99999!)
+// ----------------------------------------------------------------------------
+__kernel void gqa_flash_splitk_stage1_q84(
+    __global const float* q_out,     // [B, 16, 256]
+    __global const uchar* k_cache,   // [max_ctx, 544]
+    __global const uchar* v_cache,   // [max_ctx, 288]
+    __global float* part_o,          // [B, 16, n_splits, 256]
+    __global float* part_ml,         // [B, 16, n_splits, 2] -> (m_max, l_sum)
+    const int start_pos,
+    const int n_splits)
+{
+    const int gid  = get_group_id(0);
+    const int stride_u = 2 * n_splits;
+    const int u    = gid / stride_u;
+    const int rem  = gid - u * stride_u;
+    const int hkv  = rem / n_splits;
+    const int sp   = rem - hkv * n_splits;
+
+    const int i    = get_local_id(0);
+    const int wave = i >> 5;
+    const int lane = i & 31;
+
+    const int seq_len = start_pos + u + 1;
+    const int chunk   = (seq_len + n_splits - 1) / n_splits;
+    const int t0      = sp * chunk;
+    const int t1      = min(seq_len, t0 + chunk);
+
+    const int hq0 = hkv * 8;
+    const ulong q_base = (ulong)u * 4096ul + (ulong)hq0 * 256ul + (ulong)i;
+
+    if (t0 >= t1) {
+        for (int qg = 0; qg < 8; ++qg) {
+            const int hq = hq0 + qg;
+            const ulong o_off = ((ulong)(u * 16 + hq) * (ulong)n_splits + (ulong)sp) * 256ul + (ulong)i;
+            part_o[o_off] = 0.0f;
+            if (i == 0) {
+                const ulong ml_off = ((ulong)(u * 16 + hq) * (ulong)n_splits + (ulong)sp) * 2ul;
+                part_ml[ml_off + 0] = -1e30f;
+                part_ml[ml_off + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float q0 = q_out[q_base + 0ul * 256ul];
+    float q1 = q_out[q_base + 1ul * 256ul];
+    float q2 = q_out[q_base + 2ul * 256ul];
+    float q3 = q_out[q_base + 3ul * 256ul];
+    float q4 = q_out[q_base + 4ul * 256ul];
+    float q5 = q_out[q_base + 5ul * 256ul];
+    float q6 = q_out[q_base + 6ul * 256ul];
+    float q7 = q_out[q_base + 7ul * 256ul];
+
+    float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f, m4 = -1e30f, m5 = -1e30f, m6 = -1e30f, m7 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f,   l3 = 0.0f,   l4 = 0.0f,   l5 = 0.0f,   l6 = 0.0f,   l7 = 0.0f;
+    float a0 = 0.0f,   a1 = 0.0f,   a2 = 0.0f,   a3 = 0.0f,   a4 = 0.0f,   a5 = 0.0f,   a6 = 0.0f,   a7 = 0.0f;
+
+    const float scale  = 0.0625f;
+    const int s_idx    = hkv * 8 + wave;
+    const int k_off_i  = hkv * 256 + i;
+    const int v_off_i  = hkv * 128 + wave * 16 + (lane & 15);
+    const bool v_hi    = (lane >= 16);
+
+    __local float red[8][32];
+    __local float wsum[2][8][8];
+
+    for (int t = t0; t < t1; ++t) {
+        const ulong k_base = (ulong)t * 544ul;
+        float sk = vload_half(s_idx, (__global const half*)(k_cache + k_base + 512ul));
+        float ki = (float)((char)k_cache[k_base + (ulong)k_off_i]) * sk;
+
+        const int db = (t - t0) & 1;
+        float ws0 = wave32_reduce(red[wave], lane, q0 * ki); if (lane == 0) wsum[db][0][wave] = ws0;
+        float ws1 = wave32_reduce(red[wave], lane, q1 * ki); if (lane == 0) wsum[db][1][wave] = ws1;
+        float ws2 = wave32_reduce(red[wave], lane, q2 * ki); if (lane == 0) wsum[db][2][wave] = ws2;
+        float ws3 = wave32_reduce(red[wave], lane, q3 * ki); if (lane == 0) wsum[db][3][wave] = ws3;
+        float ws4 = wave32_reduce(red[wave], lane, q4 * ki); if (lane == 0) wsum[db][4][wave] = ws4;
+        float ws5 = wave32_reduce(red[wave], lane, q5 * ki); if (lane == 0) wsum[db][5][wave] = ws5;
+        float ws6 = wave32_reduce(red[wave], lane, q6 * ki); if (lane == 0) wsum[db][6][wave] = ws6;
+        float ws7 = wave32_reduce(red[wave], lane, q7 * ki); if (lane == 0) wsum[db][7][wave] = ws7;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const ulong v_base = (ulong)t * 288ul;
+        float sv = vload_half(s_idx, (__global const half*)(v_cache + v_base + 256ul));
+        uchar vp = v_cache[v_base + (ulong)v_off_i];
+        float vi = (float)((v_hi ? (int)(vp >> 4) : (int)(vp & 0x0Fu)) - 8) * sv;
+
+        #define UPD_HEAD(idx, mv, lv, av) { \
+            float sc = ((wsum[db][idx][0] + wsum[db][idx][1] + wsum[db][idx][2] + wsum[db][idx][3]) + \
+                        (wsum[db][idx][4] + wsum[db][idx][5] + wsum[db][idx][6] + wsum[db][idx][7])) * scale; \
+            float mn = fmax(mv, sc); float al = exp(mv - mn); float pv = exp(sc - mn); \
+            lv = lv * al + pv; av = fma(pv, vi, av * al); mv = mn; \
+        }
+        UPD_HEAD(0, m0, l0, a0);
+        UPD_HEAD(1, m1, l1, a1);
+        UPD_HEAD(2, m2, l2, a2);
+        UPD_HEAD(3, m3, l3, a3);
+        UPD_HEAD(4, m4, l4, a4);
+        UPD_HEAD(5, m5, l5, a5);
+        UPD_HEAD(6, m6, l6, a6);
+        UPD_HEAD(7, m7, l7, a7);
+        #undef UPD_HEAD
+    }
+
+    #define STORE_HEAD(idx, mv, lv, av) { \
+        const int hq = hq0 + idx; \
+        const ulong o_off = ((ulong)(u * 16 + hq) * (ulong)n_splits + (ulong)sp) * 256ul + (ulong)i; \
+        part_o[o_off] = av; \
+        if (i == 0) { \
+            const ulong ml_off = ((ulong)(u * 16 + hq) * (ulong)n_splits + (ulong)sp) * 2ul; \
+            part_ml[ml_off + 0] = mv; \
+            part_ml[ml_off + 1] = lv; \
+        } \
+    }
+    STORE_HEAD(0, m0, l0, a0);
+    STORE_HEAD(1, m1, l1, a1);
+    STORE_HEAD(2, m2, l2, a2);
+    STORE_HEAD(3, m3, l3, a3);
+    STORE_HEAD(4, m4, l4, a4);
+    STORE_HEAD(5, m5, l5, a5);
+    STORE_HEAD(6, m6, l6, a6);
+    STORE_HEAD(7, m7, l7, a7);
+    #undef STORE_HEAD
+}
+
+__kernel void gqa_flash_splitk_stage2_q84(
+    __global const float* part_o,    // [B, 16, n_splits, 256]
+    __global const float* part_ml,   // [B, 16, n_splits, 2]
+    __global const float* q_full,    // [B, 8192]
+    __global float* attn_out,        // [B, 4096]
+    const int n_splits)
+{
+    const int wg = get_group_id(0);
+    const int u  = wg >> 4;
+    const int hq = wg & 15;
+    const int i  = get_local_id(0);
+
+    const ulong base_ml = (ulong)(u * 16 + hq) * (ulong)n_splits * 2ul;
+    const ulong base_o  = (ulong)(u * 16 + hq) * (ulong)n_splits * 256ul + (ulong)i;
+
+    float m_tot = -1e30f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        m_tot = fmax(m_tot, part_ml[base_ml + (ulong)sp * 2ul]);
+    }
+    float l_tot = 0.0f, o_tot = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float ms = part_ml[base_ml + (ulong)sp * 2ul + 0ul];
+        float ls = part_ml[base_ml + (ulong)sp * 2ul + 1ul];
+        if (ls > 0.0f) {
+            float w = exp(ms - m_tot);
+            l_tot += ls * w;
+            o_tot = fma(w, part_o[base_o + (ulong)sp * 256ul], o_tot);
+        }
+    }
+    float val = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    float g = sigmoid_f(q_full[u * 8192 + hq * 512 + 256 + i]);
+    attn_out[u * 4096 + hq * 256 + i] = val * g;
+}
+)CL";

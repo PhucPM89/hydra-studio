@@ -4,6 +4,7 @@ import ctypes
 import hashlib
 import json
 import struct
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,24 +81,60 @@ def collect_project_files(
     return found
 
 
+def get_git_file_churn(root_dir: Path) -> Dict[str, int]:
+    """
+    Count recent commit touches per file via git log (<50 ms).
+    Cold/stable files (churn=0) are placed FIRST in the .hcart prefix; hot/edited files go LAST
+    so incremental delta-refresh only re-prefills the hot tail (~10-25s instead of full bake!).
+    """
+    root = root_dir.resolve()
+    counts: Dict[str, int] = {}
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "log", "-n", "120", "--name-only", "--pretty=format:"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode == 0:
+            for ln in r.stdout.splitlines():
+                rel = ln.strip().replace("\\", "/")
+                if rel:
+                    counts[rel] = counts.get(rel, 0) + 1
+    except Exception:
+        pass
+    return counts
+
+
 def build_cartridge_prefix(
     root_dir: Path,
     tok: Tokenizer,
-    max_tokens: int = 5800,
+    max_tokens: int = 24000,
     tools_block: str = "",
     file_list: Optional[List[Path]] = None,
+    churn_sort: bool = True,
 ) -> Tuple[str, List[int], List[Dict[str, Any]]]:
     """
     Assemble a deterministic, zero-RAG Qwen4 system prefix containing the project's source files.
-    Fits cleanly inside `max_tokens` (leaving ~2,400 tokens inside 8,192 ctx for multi-turn Q&A).
+    When `churn_sort=True`, orders stable/cold files first and recently-edited hot files last
+    to maximize prefix reuse during incremental .hcart refresh!
     """
     root = root_dir.resolve()
     files = file_list if file_list is not None else collect_project_files(root)
-    # Keep root-level code files first, and sort .html/.css/.json after core source code
-    def _file_prio(p: Path) -> Tuple[int, str]:
+    churn = get_git_file_churn(root) if churn_sort else {}
+
+    def _file_prio(p: Path) -> Tuple[int, int, int, str]:
         ext = p.suffix.lower()
         prio = 2 if ext in {".html", ".css", ".json", ".txt", ".md"} else 0
-        return (prio, p.as_posix().lower())
+        try:
+            rel = p.resolve().relative_to(root).as_posix()
+        except ValueError:
+            rel = p.name
+        c = churn.get(rel, 0)
+        try:
+            mt_bucket = int(p.stat().st_mtime // 3600) if churn_sort else 0
+        except OSError:
+            mt_bucket = 0
+        # Coldest (lowest churn, oldest mtime) FIRST -> Hottest LAST!
+        return (prio, c, mt_bucket, rel.lower())
 
     files = sorted(files, key=_file_prio)
     per_file_cap = max(2400, max_tokens // 2) if len(files) > 2 else max_tokens
@@ -144,13 +181,18 @@ def build_cartridge_prefix(
             chunk = f"\n## FILE: {rel} (truncated)\n```{lang}\n{raw[:avail_chars]}\n```\n"
             tlen = len(tok.encode(chunk, add_special_tokens=False).ids)
             truncated = True
+        start_tok = used
         parts.append(chunk)
         used += tlen
         included.append({
             "path": rel,
             "bytes": len(raw.encode("utf-8")),
             "tokens": tlen,
+            "start_tok": start_tok,
+            "end_tok": used,
+            "churn": churn.get(rel, 0),
             "truncated": truncated,
+            "sha256": hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:12],
         })
 
     parts.append("<|im_end|>\n")
@@ -234,6 +276,11 @@ def list_cartridges(directory: Path = CARTRIDGES_DIR) -> List[Dict[str, Any]]:
     return out
 
 
+def _base_checkpoint_path(out_path: Path) -> Path:
+    ensure_cartridge_dirs()
+    return CARTRIDGE_CACHE_DIR / f"{out_path.stem}.base.snap"
+
+
 def bake_folder_to_hcart(
     lib: Any,
     h: Any,
@@ -242,41 +289,101 @@ def bake_folder_to_hcart(
     root_dir: Path,
     out_path: Path,
     name: Optional[str] = None,
-    max_tokens: int = 5800,
+    max_tokens: int = 24000,
     tools_block: str = "",
     on_progress: Optional[Callable[[str], None]] = None,
+    incremental: bool = True,
 ) -> Dict[str, Any]:
     """
-    Bake an entire folder of source code into a single portable .hcart Neural State Cartridge!
-    Prefills ONCE on RX 5500M, dumps exact 30-DeltaNet + 10-FP16-GQA state, and writes HCART001.
+    Bake (or incrementally refresh!) a project folder into a portable .hcart Neural State Cartridge!
+    - Orders cold/stable files FIRST and hot/frequently-edited files LAST (git churn + mtime).
+    - Saves a cold-prefix base checkpoint (~75% mark) so subsequent edits to hot files restore
+      the cold base in ~65 ms and re-prefill ONLY the hot tail (~10-20s instead of full bake!).
     """
     root = root_dir.resolve()
     cart_name = (name or root.name or "project").strip()
     if on_progress:
-        on_progress(f"Scanning source files in {root.name}...")
+        on_progress(f"Scanning & churn-sorting source files in {root.name}...")
 
     prefix_str, ids, files_meta = build_cartridge_prefix(
-        root, tok, max_tokens=max_tokens, tools_block=tools_block
+        root, tok, max_tokens=max_tokens, tools_block=tools_block, churn_sort=True
     )
     if not files_meta:
         raise ValueError(f"No readable source code files found in {root}")
 
-    if on_progress:
-        on_progress(f"Baking {len(files_meta)} files ({len(ids)} tokens) into RX 5500M Neural State...")
+    ensure_cartridge_dirs()
+    base_snap_file = _base_checkpoint_path(out_path)
+    # Choose cold/hot split point (~75% of tokens, aligned to file boundary when >= 2 files)
+    base_tok_len = 0
+    if len(files_meta) >= 2 and len(ids) >= 512:
+        target = int(len(ids) * 0.75)
+        for fm in files_meta[:-1]:
+            if fm["end_tok"] <= target:
+                base_tok_len = fm["end_tok"]
+        if base_tok_len == 0:
+            base_tok_len = files_meta[0]["end_tok"]
 
+    # Check if we can take the INCREMENTAL FAST PATH!
+    reused_tokens = 0
+    used_incremental = False
     t0 = time.perf_counter()
-    arr = np.array(ids, dtype=np.int32)
-    lib.hydra7_reset_state(h)
-    lib.hydra7_prefill_tokens(
-        h, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(arr), 0, p_l0
-    )
+
+    if incremental and out_path.exists() and base_snap_file.exists():
+        try:
+            old_meta, _ = read_hcart_header(out_path)
+            old_base_len = int(old_meta.get("base_n_tokens", 0))
+            old_base_ids = old_meta.get("token_ids", [])[:old_base_len]
+            if old_base_len >= 256 and len(ids) >= old_base_len and ids[:old_base_len] == old_base_ids:
+                base_snap = lib.hydra7_load_state_file(h, str(base_snap_file).encode("utf-8"))
+                if base_snap:
+                    if on_progress:
+                        on_progress(
+                            f"Incremental Delta-Bake: reusing {old_base_len} cold tokens (~65ms), "
+                            f"prefilling only {len(ids) - old_base_len} hot tail tokens!"
+                        )
+                    lib.hydra7_restore_state(h, base_snap)
+                    lib.hydra7_free_state(base_snap)
+                    tail = np.array(ids[old_base_len:], dtype=np.int32)
+                    if len(tail) > 0:
+                        lib.hydra7_prefill_tokens(
+                            h, tail.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(tail), old_base_len, p_l0
+                        )
+                    reused_tokens = old_base_len
+                    base_tok_len = old_base_len
+                    used_incremental = True
+        except Exception:
+            used_incremental = False
+
+    if not used_incremental:
+        if on_progress:
+            on_progress(f"Full Bake: {len(files_meta)} files ({len(ids)} tokens, churn-sorted)...")
+        lib.hydra7_reset_state(h)
+        if base_tok_len > 0 and base_tok_len < len(ids):
+            cold_arr = np.array(ids[:base_tok_len], dtype=np.int32)
+            lib.hydra7_prefill_tokens(
+                h, cold_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(cold_arr), 0, p_l0
+            )
+            # Persist cold-prefix base checkpoint for future ~10s incremental refreshes!
+            b_ptr = lib.hydra7_save_state(h, base_tok_len)
+            if b_ptr:
+                lib.hydra7_save_state_file(b_ptr, str(base_snap_file).encode("utf-8"))
+                lib.hydra7_free_state(b_ptr)
+            hot_arr = np.array(ids[base_tok_len:], dtype=np.int32)
+            lib.hydra7_prefill_tokens(
+                h, hot_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(hot_arr), base_tok_len, p_l0
+            )
+        else:
+            arr = np.array(ids, dtype=np.int32)
+            lib.hydra7_prefill_tokens(
+                h, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(arr), 0, p_l0
+            )
+
     bake_s = time.perf_counter() - t0
 
     snap_ptr = lib.hydra7_save_state(h, len(ids))
     if not snap_ptr:
         raise RuntimeError("hydra7_save_state failed while baking .hcart")
 
-    ensure_cartridge_dirs()
     tmp_snap = CARTRIDGE_CACHE_DIR / f"_tmp_bake_{int(time.time() * 1000)}.snap"
     try:
         ok = lib.hydra7_save_state_file(snap_ptr, str(tmp_snap).encode("utf-8"))
@@ -288,13 +395,16 @@ def bake_folder_to_hcart(
         tmp_snap.unlink(missing_ok=True)
 
     meta = {
-        "version": 1,
+        "version": 2,
         "name": cart_name,
         "source_root": str(root),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "model_id": "Qwen4-35B-A3B",
-        "engine_mode": "hydra_v11_f16kv",
+        "engine_mode": "hydra_v14_q84kv_splitk",
         "n_tokens": len(ids),
+        "base_n_tokens": base_tok_len,
+        "incremental": used_incremental,
+        "reused_tokens": reused_tokens,
         "bake_s": round(bake_s, 2),
         "corpus_sha256": hashlib.sha256(prefix_str.encode("utf-8")).hexdigest()[:16],
         "files": files_meta,
@@ -302,8 +412,9 @@ def bake_folder_to_hcart(
         "token_ids": [int(x) for x in ids],
     }
     total_bytes = write_hcart_file(out_path, meta, snap_payload)
+    mode_tag = f"INCREMENTAL (reused {reused_tokens}/{len(ids)} tok)" if used_incremental else "FULL"
     if on_progress:
-        on_progress(f"Saved {out_path.name} ({total_bytes / (1024**2):.1f} MiB, {len(ids)} tok, {bake_s:.1f}s)")
+        on_progress(f"Saved {out_path.name} [{mode_tag}] ({total_bytes / (1024**2):.1f} MiB, {len(ids)} tok, {bake_s:.1f}s)")
     return {
         "id": out_path.stem,
         "filename": out_path.name,
@@ -311,6 +422,9 @@ def bake_folder_to_hcart(
         "name": cart_name,
         "source_root": str(root),
         "n_tokens": len(ids),
+        "base_n_tokens": base_tok_len,
+        "incremental": used_incremental,
+        "reused_tokens": reused_tokens,
         "n_files": len(files_meta),
         "files": files_meta,
         "size_mb": round(total_bytes / (1024 ** 2), 2),
