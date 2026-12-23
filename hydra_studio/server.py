@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from .cartridge import CARTRIDGES_DIR, list_cartridges
 from .cloud_bridge import CloudTunnelManager, run_cloud_agent_turn
 from .config import APP_DATA_DIR, AppConfig
 from .db import HistoryDB
@@ -175,6 +176,17 @@ class TunnelStartReq(BaseModel):
     provider: str = ""
 
 
+class CartridgeBakeReq(BaseModel):
+    project_id: Optional[str] = None
+    name: Optional[str] = None
+    max_tokens: int = 5800
+
+
+class CartridgeMountReq(BaseModel):
+    cartridge_id: str = ""
+    path: str = ""
+
+
 class OpenAIChatReq(BaseModel):
     model: str = "hydra-qwen4-35b"
     messages: List[Dict[str, Any]]
@@ -304,6 +316,77 @@ def api_delete_project(project_id: str):
     ok = db.delete_project(project_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Project not found")
+    return {"ok": True}
+
+
+# ---------------- Neural State Cartridges (.hcart — Zero-RAG Codebase Memory) ----------------
+@app.get("/api/cartridges")
+def api_list_cartridges():
+    return {
+        "cartridges": list_cartridges(),
+        "active": engine.active_cartridge_info(),
+        "dir": str(CARTRIDGES_DIR),
+    }
+
+
+@app.post("/api/cartridges/bake")
+def api_bake_cartridge(req: CartridgeBakeReq):
+    root = _project_root(req.project_id)
+    try:
+        res = engine.bake_project_cartridge(
+            root_dir=root,
+            name=req.name or root.name,
+            max_tokens=max(1024, min(6400, int(req.max_tokens))),
+            auto_mount=True,
+        )
+        return {"ok": True, "cartridge": res, "active": engine.active_cartridge_info()}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/cartridges/mount")
+def api_mount_cartridge(req: CartridgeMountReq):
+    try:
+        if req.path:
+            p = Path(req.path).resolve()
+            if p.suffix.lower() != ".hcart":
+                raise ValueError("Chỉ chấp nhận file .hcart hợp lệ.")
+        elif req.cartridge_id:
+            safe_id = Path(req.cartridge_id).name
+            if not safe_id.endswith(".hcart"):
+                safe_id += ".hcart"
+            p = (CARTRIDGES_DIR / safe_id).resolve()
+            p.relative_to(CARTRIDGES_DIR.resolve())
+        else:
+            raise ValueError("Thiếu cartridge_id hoặc path.")
+        info = engine.mount_cartridge(p)
+        return {"ok": True, "active": info}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/cartridges/unmount")
+def api_unmount_cartridge():
+    engine.unmount_cartridge()
+    return {"ok": True, "active": None}
+
+
+@app.delete("/api/cartridges/{cartridge_id}")
+def api_delete_cartridge(cartridge_id: str):
+    safe_id = Path(cartridge_id).name
+    if not safe_id.endswith(".hcart"):
+        safe_id += ".hcart"
+    p = (CARTRIDGES_DIR / safe_id).resolve()
+    try:
+        p.relative_to(CARTRIDGES_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Invalid cartridge path")
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Cartridge not found")
+    act = engine.active_cartridge_info()
+    if act and Path(act["path"]).resolve() == p:
+        engine.unmount_cartridge()
+    p.unlink(missing_ok=True)
     return {"ok": True}
 
 

@@ -210,6 +210,63 @@ def test_desktop_icon_and_real_chrome_cdp():
     chrome.close()
 
 
+def test_hcart_container_and_api_safety(tmp_path: Path):
+    from hydra_studio.cartridge import (
+        collect_project_files,
+        ensure_cached_snap_slice,
+        list_cartridges,
+        read_hcart_header,
+        write_hcart_file,
+    )
+
+    # 1) Smart source collector skips .git/node_modules/__pycache__ and keeps real code
+    proj = tmp_path / "SampleRepo"
+    (proj / ".git").mkdir(parents=True)
+    (proj / ".git" / "config.py").write_text("SECRET = 1\n", encoding="utf-8")
+    (proj / "node_modules").mkdir()
+    (proj / "node_modules" / "dep.js").write_text("x=1\n", encoding="utf-8")
+    (proj / "src").mkdir()
+    (proj / "src" / "app.py").write_text("def hello(): return 'HYDRA'\n", encoding="utf-8")
+    found = collect_project_files(proj)
+    assert [p.name for p in found] == ["app.py"]
+
+    # 2) Portable HCART001 container roundtrip + cached HYDSNAP2 slice
+    fake_snap = b"HYDSNAP2" + b"\x01\x02\x03\x04" * 256
+    hcart_file = tmp_path / "sample.hcart"
+    meta_in = {
+        "version": 1,
+        "name": "SampleRepo",
+        "source_root": str(proj),
+        "n_tokens": 128,
+        "files": [{"path": "src/app.py", "bytes": 28, "tokens": 12}],
+        "corpus_sha256": "abc123",
+        "system_prefix": "<|im_start|>system\nhi<|im_end|>\n",
+        "token_ids": [1, 2, 3],
+    }
+    sz = write_hcart_file(hcart_file, meta_in, fake_snap)
+    assert sz > len(fake_snap) + 12
+    meta_out, off = read_hcart_header(hcart_file)
+    assert meta_out["name"] == "SampleRepo" and meta_out["n_tokens"] == 128
+    sliced = ensure_cached_snap_slice(hcart_file, meta_out, off)
+    assert sliced.read_bytes() == fake_snap
+    sliced.unlink(missing_ok=True)
+    listed = list_cartridges(tmp_path)
+    assert len(listed) == 1 and listed[0]["name"] == "SampleRepo"
+
+    # 3) REST API safety: /api/cartridges lists cleanly & rejects non-.hcart paths
+    import hydra_studio.server as srv
+    orig_bg = srv._bg_load_engine
+    srv._bg_load_engine = lambda: None
+    try:
+        with TestClient(srv.app) as client:
+            r = client.get("/api/cartridges")
+            assert r.status_code == 200 and "cartridges" in r.json()
+            bad = client.post("/api/cartridges/mount", json={"path": r"C:\Windows\win.ini"})
+            assert bad.status_code == 400
+    finally:
+        srv._bg_load_engine = orig_bg
+
+
 @pytest.mark.skipif(os.environ.get("HYDRA_E2E") != "1", reason="Set HYDRA_E2E=1 for live 35B GPU regression test")
 def test_live_35b_multi_project_e2e(tmp_path: Path):
     proj_a = tmp_path / "ClientAlpha"

@@ -504,6 +504,7 @@
     <span>📁 <b id="topProjName">HYDRA Workspace</b></span>
   </div>
   <div class="tb-right">
+    <button id="cartBtn" class="icon-btn" onclick="openCartridges()" title="Neural State Cartridges (.hcart — Zero-RAG Codebase Memory)">🧠 Memory</button>
     <button class="icon-btn" onclick="openChromeTab()" title="Mở tab Chrome Live trong trình xem giữa">🌐 Chrome</button>
     <button class="icon-btn" onclick="toggleLeftPane()" title="Ẩn/hiện Workspace (Ctrl+B)">◧</button>
     <button class="icon-btn" onclick="cycleTheme()" id="themeBtn" title="Đổi giao diện Dark / Light / Midnight">☾</button>
@@ -691,6 +692,39 @@
   </div>
 </div>
 
+<!-- Neural State Cartridges (.hcart) Modal -->
+<div id="cartModal" class="modal-bg" onclick="if(event.target===this)closeCartridges()">
+  <div class="modal" style="width:540px;">
+    <div class="modal-head">
+      <span>🧠 Neural State Cartridges (.hcart · 0% RAG)</span>
+      <button class="icon-btn" onclick="closeCartridges()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="set-card">
+        <div class="set-row">
+          <div>
+            <div style="font-weight:600;">Bake dự án hiện tại → .hcart</div>
+            <div class="set-sub">Prefill 1 lần toàn bộ mã nguồn vào 30 tầng DeltaNet + 10 tầng GQA FP16 → nạp lại trong ~50ms không cần RAG.</div>
+          </div>
+          <button id="bakeCartBtn" class="mini-pill pri" onclick="bakeCurrentProject()">Bake Project</button>
+        </div>
+        <div id="cartStatusMsg" style="font-size:11.5px;color:var(--text-2);display:none;"></div>
+      </div>
+      <div id="cartActiveBanner" style="display:none;" class="set-card">
+        <div class="set-row">
+          <div>
+            <div style="font-weight:600;color:var(--green);" id="cartActiveTitle">Mounted</div>
+            <div class="set-sub" id="cartActiveSub"></div>
+          </div>
+          <button class="mini-pill" onclick="unmountCartridge()">Unmount</button>
+        </div>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-3);font-weight:600;text-transform:uppercase;">Saved Cartridges</div>
+      <div id="cartList" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;"></div>
+    </div>
+  </div>
+</div>
+
 <!-- Settings Modal -->
 <div id="settingsModal" class="modal-bg" onclick="if(event.target===this)closeSettings()">
   <div class="modal">
@@ -713,8 +747,8 @@
       <div class="set-row">
         <div><div>Engine Precision</div><div class="set-sub">HYDRA v11.4 · FP16 KV 8K ctx (RX 5500M)</div></div>
         <select id="precSel" class="set-inp" style="width:auto;" onchange="updatePrecision(this.value)">
-          <option value="0.11" selected>4/4 EXACT (Fast)</option>
-          <option value="0.0">Exact Top-8</option>
+          <option value="0.0" selected>Exact Top-8 (Best Quality)</option>
+          <option value="0.11">Tail-Pruned (Max Speed)</option>
         </select>
       </div>
       <div class="set-row">
@@ -1581,6 +1615,108 @@ function renderTelemetry(t, chromeRunning) {
   document.getElementById('sbCtx').textContent = `${t.ctx_used} / ${t.max_ctx}`;
   document.getElementById('sbSpeed').textContent = t.tps ? `${t.tps} tok/s` : '';
   if (chromeRunning !== undefined) document.getElementById('sbChromeDot').className = 'sdot ' + (chromeRunning ? 'ready' : '');
+  const cb = document.getElementById('cartBtn');
+  if (cb) {
+    if (t.cartridge) {
+      cb.textContent = `🧠 ${t.cartridge.name} (${t.cartridge.n_tokens})`;
+      cb.style.color = 'var(--green)';
+    } else {
+      cb.textContent = '🧠 Memory';
+      cb.style.color = '';
+    }
+  }
+}
+
+async function openCartridges() {
+  document.getElementById('cartModal').classList.add('open');
+  await refreshCartridges();
+}
+function closeCartridges() { document.getElementById('cartModal').classList.remove('open'); }
+
+async function refreshCartridges() {
+  const listEl = document.getElementById('cartList');
+  listEl.innerHTML = '<div style="font-size:12px;color:var(--text-3);">Đang tải...</div>';
+  try {
+    const d = await (await fetch('/api/cartridges')).json();
+    const banner = document.getElementById('cartActiveBanner');
+    if (d.active) {
+      banner.style.display = 'flex';
+      document.getElementById('cartActiveTitle').textContent = `● Mounted: ${d.active.name} (.hcart)`;
+      document.getElementById('cartActiveSub').textContent = `${d.active.n_files} files · ${d.active.n_tokens} tokens · ${d.active.size_mb} MiB · Mount ${d.active.mount_ms} ms`;
+    } else {
+      banner.style.display = 'none';
+    }
+    const items = d.cartridges || [];
+    if (!items.length) {
+      listEl.innerHTML = '<div style="font-size:12px;color:var(--text-3);padding:8px;">Chưa có .hcart nào. Bấm <b>Bake Project</b> để đóng băng dự án hiện tại.</div>';
+      return;
+    }
+    listEl.innerHTML = '';
+    for (const c of items) {
+      const isAct = d.active && d.active.id === c.id;
+      const row = document.createElement('div');
+      row.className = 'set-card';
+      row.style.padding = '8px 10px';
+      row.innerHTML = `
+        <div class="set-row">
+          <div style="min-width:0;">
+            <div style="font-weight:600;color:${isAct ? 'var(--green)' : 'var(--text-bright)'};">${esc(c.name)} <span style="font-weight:400;color:var(--text-3);font-size:11px;">${c.size_mb} MiB</span></div>
+            <div class="set-sub">${c.n_files} files · ${c.n_tokens} tokens · Bake ${c.bake_s}s</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            ${isAct ? `<button class="mini-pill" onclick="unmountCartridge()">Unmount</button>` : `<button class="mini-pill pri" onclick="mountCartridge('${esc(c.id)}')">Mount (~50ms)</button>`}
+            <button class="mini-pill" onclick="deleteCartridge('${esc(c.id)}')">✕</button>
+          </div>
+        </div>`;
+      listEl.appendChild(row);
+    }
+  } catch (e) {
+    listEl.innerHTML = `<div style="color:var(--red);font-size:12px;">Lỗi: ${esc(e.message)}</div>`;
+  }
+}
+
+async function bakeCurrentProject() {
+  const btn = document.getElementById('bakeCartBtn');
+  const msg = document.getElementById('cartStatusMsg');
+  btn.disabled = true; btn.textContent = 'Baking...';
+  msg.style.display = 'block';
+  msg.textContent = 'Đang prefill mã nguồn dự án vào RX 5500M để tạo .hcart (mất ~30-180s lần đầu)...';
+  try {
+    const r = await fetch('/api/cartridges/bake', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ project_id: curProjectId, max_tokens: 5800 }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Bake failed');
+    msg.style.color = 'var(--green)';
+    msg.textContent = `✓ Đã bake & mount ${d.cartridge.filename} (${d.cartridge.n_files} files, ${d.cartridge.n_tokens} tok, ${d.cartridge.size_mb} MiB, mount ${d.cartridge.mount_ms || 0}ms)!`;
+    await refreshCartridges();
+    pollStatus();
+  } catch (e) {
+    msg.style.color = 'var(--red)';
+    msg.textContent = `Lỗi: ${e.message}`;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Bake Project';
+  }
+}
+
+async function mountCartridge(cid) {
+  const r = await fetch('/api/cartridges/mount', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ cartridge_id: cid }) });
+  const d = await r.json();
+  if (!r.ok) { alert(d.detail || 'Mount failed'); return; }
+  await refreshCartridges();
+  pollStatus();
+}
+async function unmountCartridge() {
+  await fetch('/api/cartridges/unmount', { method:'POST' });
+  await refreshCartridges();
+  pollStatus();
+}
+async function deleteCartridge(cid) {
+  if (!confirm(`Xóa cartridge ${cid}.hcart?`)) return;
+  await fetch(`/api/cartridges/${encodeURIComponent(cid)}`, { method:'DELETE' });
+  await refreshCartridges();
+  pollStatus();
 }
 
 async function pollStatus() {
@@ -1645,7 +1781,7 @@ document.addEventListener('keydown', (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); openSettings(); }
   if (e.altKey && e.key.toLowerCase() === 'n') { e.preventDefault(); createNewConv(); }
-  if (e.key === 'Escape') { closeSettings(); closeAddProject(); }
+  if (e.key === 'Escape') { closeSettings(); closeAddProject(); closeCartridges(); }
 });
 
 async function initApp() {

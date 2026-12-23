@@ -1,0 +1,121 @@
+[
+  {
+    "name": "HYDRA v7.3 Lossless (AD-Q4_K_M, 4K ctx)",
+    "mode": "v7",
+    "tail_thresh": 0.0,
+    "vram_gib": 3.25,
+    "ram_gib": 6.59,
+    "ppl": 11.2139,
+    "coding_pass": "5/6",
+    "avg_decode_tps": 6.48,
+    "tasks": [
+      {
+        "id": "C1_lru_cache",
+        "pass": true,
+        "tps": 6.36,
+        "ttft_s": 14.34,
+        "tokens": 147
+      },
+      {
+        "id": "C2_merge_intervals",
+        "pass": true,
+        "tps": 6.8,
+        "ttft_s": 9.25,
+        "tokens": 118
+      },
+      {
+        "id": "C3_dijkstra",
+        "pass": true,
+        "tps": 6.42,
+        "ttft_s": 12.52,
+        "tokens": 212
+      },
+      {
+        "id": "C4_eval_rpn",
+        "pass": true,
+        "tps": 6.43,
+        "ttft_s": 9.43,
+        "tokens": 135
+      },
+      {
+        "id": "C5_edit_distance",
+        "pass": true,
+        "tps": 6.81,
+        "ttft_s": 9.04,
+        "tokens": 159
+      },
+      {
+        "id": "C6_toposort",
+        "pass": false,
+        "tps": 6.04,
+        "ttft_s": 11.15,
+        "tokens": 240,
+        "err": "truncated at 240 tok"
+      }
+    ]
+  },
+  {
+    "name": "HYDRA v11.4 Exact-Route (VQ512+Sp50, th=0.0, 8K ctx)",
+    "mode": "v8",
+    "tail_thresh": 0.0,
+    "load_s": 33.52,
+    "vram_gib": 3.09,
+    "ram_gib": 3.68,
+    "ppl": 15.9565,
+    "coding_pass": "5/6",
+    "avg_decode_tps": 6.31,
+    "t1_pct": 68.6,
+    "t2_pct": 25.0,
+    "t3_pct": 6.4,
+    "tasks": [
+      {
+        "id": "C1_lru_cache",
+        "pass": false,
+        "tps": 6.15,
+        "ttft_s": 9.09,
+        "tokens": 420,
+        "err": "Traceback (most recent call last):\n  File \"C:\\Users\\minhp\\AppData\\Local\\Temp\\tmpmh25nc84.py\", line 52, in <module>\n    assert c.get(1) == 10\n           ^^^^^^^^^^^^^^\nAssertionError"
+      },
+      {
+        "id": "C2_merge_intervals",
+        "pass": true,
+        "tps": 6.71,
+        "ttft_s": 5.35,
+        "tokens": 269,
+        "err": ""
+      },
+      {
+        "id": "C3_dijkstra",
+        "pass": true,
+        "tps": 6.28,
+        "ttft_s": 7.46,
+        "tokens": 297,
+        "err": ""
+      },
+      {
+        "id": "C4_eval_rpn",
+        "pass": true,
+        "tps": 6.64,
+        "ttft_s": 5.61,
+        "tokens": 181,
+        "err": ""
+      },
+      {
+        "id": "C5_edit_distance",
+        "pass": true,
+        "tps": 5.79,
+        "ttft_s": 5.5,
+        "tokens": 352,
+        "err": ""
+      },
+      {
+        "id": "C6_toposort",
+        "pass": true,
+        "tps": 6.32,
+        "ttft_s": 7.38,
+        "tokens": 308,
+        "err": ""
+      }
+    ]
+  }
+]

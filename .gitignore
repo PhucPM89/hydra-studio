@@ -8,6 +8,7 @@ bin/
 *.pth
 *.onnx
 *.snap
+*.hcart
 *.idx
 
 # Compiled binaries & build artifacts

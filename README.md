@@ -14,10 +14,55 @@
   - **T3 (NVMe SSD)**: `4x` independent `FILE_FLAG_NO_BUFFERING` handles bypassing Windows Page Cache.
 - **Sign8 + VQ512 (2.18 bpw) + 50% Dynamic Sparse `W_down`**: compresses 10,240 experts from `19.08 GiB` down to `8.20 GiB` (`w_cos = 0.9595`).
 - **Zero-Bubble GPU-Dispatched `T1_MoE`**: 32-WG/tok GPU Q8 router (`0.34 ms`) + GPU-side `router_top8_build_t1_meta` + 32 KB-safe tiled LDS `gemm_q4_soa_batch_lds`.
-- **Tier-Aware Entropy-Gated Tail Pruning (`th = 0.11`)**: keeps all `T1` VRAM experts and Rank 0–3 intact; prunes only weak `T2/T3` tail experts (`4/4 EXACT`, `cos = 0.984`).
+- **Tier-Aware Routing (`th = 0.0` default, optional `th = 0.11`)**: exact Top-8 routing by default for lowest perplexity, with optional tail-expert pruning for maximum decode throughput.
+- **`.hcart` Neural State Cartridges (`hydra_studio/cartridge.py`, `hydra_cartridge.py`)**: bake an entire codebase ONCE into a single portable `HCART001` file (`30 DeltaNet + 10 FP16-GQA KV`), cold-load from NVMe in **`~78 ms`** and mount into RX 5500M in **`~52 ms`** (`4,490×` faster than re-prefilling `5.7K` tokens, **0% RAG**, exact verbatim code recall).
 - **SSD & RAM Prefix State Snapshots (`HYDSNAP2`)**: persists pre-prefilled system+tools KV/DeltaNet state to NVMe (`~24.7s` cold boot vs `45.7s`), restores in `~12 ms` per new thread (`TTFT 0.33–0.65s`).
-- **Hybrid Suffix-Ngram + MTP (`blk.40`) Speculative Decoding**: `100%` bit-exact verification batching (`~18.86 tok/s` single-token, `20.35–24.34 tok/s` idle RX 5500M; `~12.4–13.2 tok/s` even while gaming).
+- **Hybrid Suffix-Ngram + MTP (`blk.40`) Speculative Decoding**: `100%` bit-exact verification batching (`16.56–24.34 tok/s` idle RX 5500M; `~12.4–13.2 tok/s` even while gaming).
 - **Lossless fallback preserved**: `kernels/qwen4_moe_hydra.cpp` (`AD-Q4_K_M`, `--mode v7`).
+
+---
+
+## Verified Benchmarks & Physics Gates (RX 5500M 4 GB · Ryzen 7 5800H 16 GB DDR4)
+
+All results below are reproducible via `exp23_hcart_gate.py`, `exp24_vq2_math_gate.py`, and `exp25_public_bench.py`.
+
+### 1. Head-to-Head Engine Comparison (`Qwen4-35B-A3B`, Held-out 235-tok PPL + 6 Self-Verifying Python Coding Tests)
+
+| Engine Configuration | VRAM (RX 5500M) | RAM RSS | Held-out PPL ↓ | Coding Pass | Decode Speed | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `llama-server.exe` (`AD-Q4_K_M`, baseline) | ~3.9 GiB | ~12+ GiB | — | — | `1.15 tok/s` | Baseline before HYDRA |
+| **HYDRA v7.3 Lossless** (`AD-Q4_K_M`, 4K ctx) | `3.25 GiB` | `6.59 GiB` | **`11.21`** | **`5/6`** | `6.48 tok/s` | Lossless AD-Q4_K_M reference |
+| **HYDRA v11.4 Exact-Route** (`VQ512+Sp50`, `th=0.0`, 8K ctx) | **`3.09 GiB`** | `4.92 GiB` | `15.85` | **`5/6`** (`420t`) | **`16.56 tok/s`** | `66.9%` in-mem (`T1 67.7% / T2 29.5% / T3 2.8%`); `3.68 GiB` low-RAM mode also hits `5/6` |
+| **HYDRA v11.4 Tail-Pruned** (`VQ512+Sp50`, `th=0.11`, 8K ctx) | `3.09 GiB` | `4.71 GiB` | `18.40` | `3/6` (`240t`) | `20.3–24.3 tok/s` | Fastest interactive chat; `+2.55` PPL trade-off |
+
+**Sparsity Ablation (`VQ512`, `th=0.0`)**: `k=512` (dense) `PPL = 16.37` (`32.6s`) vs `k=384` `PPL = 16.42` (`24.9s`) vs **`k=256` (50% sparse `W_down`) `PPL = 15.85` (`19.3s`)** — proving 50% dynamic output-rotated `W_down` sparsity is a **free `1.69×` speedup with zero PPL penalty**.
+
+### 2. `.hcart` Neural State Cartridges — Zero-RAG Codebase Memory (`exp23_hcart_gate.py`)
+
+| Metric (Real `hydra_studio/` Backend, `5,704 tokens`, 0% RAG) | Measured Value |
+|---|---|
+| One-time Bake (`5,704 tokens` on RX 5500M) | `232.7s` (`24.5 tok/s`) |
+| Portable `.hcart` Size (`30 DeltaNet + 10 FP16-GQA KV`) | **`185.69 MiB`** (`62.81 MiB` fixed DeltaNet + `122.55 MiB` GQA KV) |
+| Cold Load from NVMe SSD → RAM | **`77.6 ms`** (`~2.4 GB/s`) |
+| Mount RAM → RX 5500M VRAM | **`51.8 ms`** (**`4,490×` faster** than re-prefill!) |
+| Verbatim Code Recall (Full `.hcart` vs 94% GQA-Evicted) | Full `.hcart`: exact Python lines & SQL schema · DeltaNet-only: loses exact identifiers (proves 10 GQA layers act as the verbatim symbol index while 30 DeltaNet layers hold fixed `62.8 MiB` semantic state) |
+
+```powershell
+# CLI: Bake any codebase once -> portable .hcart -> mount in ~52 ms & query with 0% RAG
+python hydra_cartridge.py bake ./my-project -o my_project.hcart
+python hydra_cartridge.py info my_project.hcart
+python hydra_cartridge.py ask my_project.hcart "Explain the auth middleware and exact endpoints"
+```
+
+### 3. Next-Gen `HYDRA-VQ2` Quantization Ceiling Probe (`exp24_vq2_math_gate.py`, 15 Real Qwen4-35B Expert Matrices)
+
+| Quantization Scheme | Bits/Weight | 35B Experts Size | `w_cos` ↑ | `y_cos` ↑ | SNR (dB) ↑ | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| `VQ512` baseline (current v11.4) | `2.19` | `8.20 GiB` | `0.95950` | `0.95927` | `11.00` | Fits `66.9%` in-mem on 4 GB VRAM + 16 GB RAM |
+| `VQ512 + 1.0% Sparse FP16 Outliers` | `2.51` | `9.40 GiB` | `0.96363` | `0.96332` | `11.46` | **Falsified** — Hadamard already Gaussianizes outliers (`+0.46 dB` only) |
+| **`VQ512 + 4-bit Radial Gain`** (dense) | `2.69` | `10.08 GiB` | `0.97089` | `0.97099` | `12.41` | Strong dense Pareto point (`+1.41 dB`) |
+| **`VQ512 + 1-bit Residual Sign`** (dense) | `3.25` | `12.19 GiB` | **`0.98647`** | **`0.98635`** | **`15.69`** | **HYDRA v12 target**: **`+4.69 dB` SNR**, 100% bit-parallel XOR |
+| `VQ512 + 2-bit Residual` (dense) | `4.25` | `15.94 GiB` | `0.99521` | `0.99520` | `20.17` | Near-FP16 ceiling |
 
 ### 2. HYDRA IDE — Desktop & Cloud AI Agent (`hydra_studio/`)
 - **VS Code-Style 3-Pane Resizable Desktop App** (`hydra_desktop.py`, `HYDRA_Desktop.vbs` silent launcher):

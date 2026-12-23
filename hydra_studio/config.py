@@ -28,7 +28,7 @@ class AppConfig:
     def _defaults(self) -> Dict[str, Any]:
         return {
             "api_key": "hydra-" + secrets.token_urlsafe(24),
-            "tail_thresh": 0.11,
+            "tail_thresh": 0.0,
             "default_provider": "local",  # "local" | "cloud"
             "cloud_base_url": "https://api.openai.com/v1",
             "cloud_api_key": "",

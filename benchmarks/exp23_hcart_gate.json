@@ -1,0 +1,161 @@
+{
+  "n_files": 4,
+  "n_tokens": 5704,
+  "bake_s": 232.72,
+  "hcart_mib": 185.69,
+  "ssd_read_ms": 77.6,
+  "breakdown": {
+    "n_pos": 5704,
+    "recr_layers": 30,
+    "gqa_layers": 10,
+    "gqa_kept_pct": 5.6,
+    "deltanet_mb": 62.81,
+    "gqa_kv_full_mb": 122.55
+  },
+  "full_hcart_exact_score": "0/5",
+  "deltanet_only_middle_evicted_score": "0/5",
+  "results_full": [
+    {
+      "id": "Q1_config",
+      "ok": false,
+      "matched": [
+        "hydra_studio"
+      ],
+      "expected": [
+        "hydra_studio",
+        "HYDRA_Workspace",
+        "history.db"
+      ],
+      "mount_ms": 51.8,
+      "ttft_s": 3.21,
+      "tps": 8.49,
+      "ans": "## Trả lời\n\nTừ `hydra_studio/config.py`:\n\n**1. Thư mục dữ liệu người dùng — `APP_DATA_DIR`**\n```python\nAPP_DATA_DIR = (Path.home() / \".hydra_studio\").resolve()\n```\n→ `~/.hydra_studio` (đã resolve đường dẫn tuyệt đối), tách khỏi thư mục source engine.\n\n**2. Thư mục workspace mặc định — `DEFAULT_WORKSPACE_DIR`**\n```python\nDEFAULT_WORKSPACE_DIR = (Path.home() / \""
+    },
+    {
+      "id": "Q2_sandbox",
+      "ok": false,
+      "matched": [
+        "write_file",
+        "run_powershell"
+      ],
+      "expected": [
+        "resolve_in_sandbox",
+        "write_file",
+        "run_powershell"
+      ],
+      "mount_ms": 54.6,
+      "ttft_s": 2.44,
+      "tps": 8.62,
+      "ans": "## 1. Tập `MUTATING_TOOLS`\n\nTrong `hydra_studio/tools.py`, lớp `HydraToolRegistry` khai báo:\n\n```python\nMUTATING_TOOLS = {\"write_file\", \"edit_file\", \"run_powershell\", \"run_python\", \"chrome_eval_js\"}\n```\n\nTức 5 công cụ **mutating/exec**: `write_file`, `edit_file`, `run_powershell`, `run_python`, `chrome_eval_js` — những tool này kích hoạt **approval"
+    },
+    {
+      "id": "Q3_chrome",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "DevToolsActivePort",
+        "9233"
+      ],
+      "mount_ms": 54.7,
+      "ttft_s": 2.36,
+      "tps": 7.51,
+      "ans": "## Trả lời ngắn\n\n**File đọc:** `chrome_controller.py` — hằng số `PROFILE_DIR` và `REAL_USER_DATA`:\n\n```python\nPROFILE_DIR = Path(__file__).resolve().parent / \"chrome_profile\"\nREAL_USER_DATA = Path(os.path.expandvars(r\"%LOCALAPPDATA%\\Google\\Chrome\\User Data\"))\n```\n\n**File/cổng fallback:** `hydra_studio/tools.py` — cổng CDP mặc định trong constructor:\n\n```python\ndef __init__(self, default_workdir: Path ="
+    },
+    {
+      "id": "Q4_security",
+      "ok": false,
+      "matched": [
+        "403"
+      ],
+      "expected": [
+        "/api/file-content",
+        "403"
+      ],
+      "mount_ms": 55.4,
+      "ttft_s": 2.75,
+      "tps": 8.0,
+      "ans": "## Endpoint đọc file dự án\n\n- **`GET /api/file?path=<relative_path>`** — đọc nội dung một file bên trong thư mục gốc của project đang active.\n  - `path` là đường dẫn **tương đối** (ví dụ `src/server.py`), được resolve qua `Path(project_root).resolve() / raw`.\n  - Handler chặn path-traversal: nếu resolved path không nằm trong `project_root` (hoặc không phải file) → trả **403** `{\"error\": \""
+    },
+    {
+      "id": "Q5_db_delete",
+      "ok": false,
+      "matched": [
+        "projects",
+        "conversations",
+        "default"
+      ],
+      "expected": [
+        "projects",
+        "conversations",
+        "messages",
+        "default"
+      ],
+      "mount_ms": 52.0,
+      "ttft_s": 2.5,
+      "tps": 9.47,
+      "ans": "## Các bảng SQLite trong `hydra_studio/db.py`\n\nLớp `HistoryDB` tạo 3 bảng (kèm migration cho DB cũ):\n\n1. **`projects`** — `id TEXT PRIMARY KEY`, `name`, `root_path` (UNIQUE), `created_at`, `last_opened_at`\n2. **`conversations`** — `id TEXT PRIMARY KEY`, `project_id` (DEFAULT `'default'`), `title`, `mode`, `effort`, `pinned`, `"
+    }
+  ],
+  "results_evicted": [
+    {
+      "id": "Q1_config",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "hydra_studio",
+        "HYDRA_Workspace",
+        "history.db"
+      ],
+      "ans": "## Trả lời\n\n**1. Thư mục dữ liệu người dùng — `APP_DATA_DIR`**\n\n```python\nAPP_DATA_DIR = Path(\n    os.getenv(\"HYDRA_APP_DATA_DIR\")\n    or Path.home() / \".hydra\"\n)\n```\n\n- Nguồn gốc: biến môi trường `HYDRA_APP_DATA_DIR`, nếu không có thì fallback về `Path.home() / \".hydra\"`.\n- Trên Windows, `Path.home()` là thư mục profile người dùng, tức là `%USERPROFILE"
+    },
+    {
+      "id": "Q2_sandbox",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "resolve_in_sandbox",
+        "write_file",
+        "run_powershell"
+      ],
+      "ans": "## 1. Phương thức chặn path traversal\n\nTrong `tools.py`, đó là:\n\n```python\ndef _safe_resolve(self, path: str) -> Path:\n    p = Path(path)\n    resolved = p if p.is_absolute() else (self.root / p).resolve()\n    try:\n        resolved.relative_to(self.root.resolve())\n    except ValueError:\n        raise ValueError(f\"Path escapes project root: {path}\")\n    return resolved\n```\n\nNó resolve đường dẫn (tương đối thì"
+    },
+    {
+      "id": "Q3_chrome",
+      "ok": false,
+      "matched": [
+        "DevToolsActivePort"
+      ],
+      "expected": [
+        "DevToolsActivePort",
+        "9233"
+      ],
+      "ans": "## Trả lời ngắn\n\n**1. File đọc:** `chrome_controller.py` bám vào Chrome thật của người dùng bằng cách đọc trực tiếp thư mục profile thật của Chrome:\n\n- `REAL_USER_DATA = Path(os.path.expandvars(r\"%LOCALAPPDATA%\\Google\\Chrome\\User Data\"))`\n- `PROFILE = REAL_USER_DATA / \"Chrome Profile\"` (cùng `Local State` để lấy `last_used` profile)\n\n**2. Cổng fallback:** `_find_debug_port()` quét file `DevToolsActivePort` trong `"
+    },
+    {
+      "id": "Q4_security",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "/api/file-content",
+        "403"
+      ],
+      "ans": "## Trả lời\n\n**1. Endpoint đọc nội dung file dự án**\n\n- Endpoint: **`GET /api/file`** (khai báo trong `server.py`, route handler `api_file()`).\n- Nhận query param `path` (ví dụ `?path=src/app.tsx`), sau đó:\n  - Resolve đường dẫn qua `PROJECT_ROOT` / `_safe_resolve()` để chống path traversal.\n  - Đọc nội dung file (có `MAX_FILE_SIZE` / giới hạn dung lượng) và trả"
+    },
+    {
+      "id": "Q5_db_delete",
+      "ok": false,
+      "matched": [
+        "projects",
+        "conversations",
+        "messages"
+      ],
+      "expected": [
+        "projects",
+        "conversations",
+        "messages",
+        "default"
+      ],
+      "ans": "## Các bảng trong `db.py`\n\nFile `db.py` tạo 4 bảng SQLite chính (trong `init_db()`):\n\n| Bảng | Vai trò |\n|---|---|\n| **`projects`** | Bảng cha — lưu `id`, `name`, `created_at` |\n| **`conversations`** | Mỗi hội thoại thuộc một project (`project_id` FK → `projects.id`, `ON DELETE CASCADE`) |\n| **`messages`** | Mỗi tin nhắn thuộc một conversation (`conversation"
+    }
+  ]
+}

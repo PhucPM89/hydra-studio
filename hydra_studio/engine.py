@@ -29,6 +29,12 @@ from chat_30b import (
     sample_or_verify_token,
     suffix_ngram_draft,
 )
+from .cartridge import (
+    CARTRIDGES_DIR,
+    bake_folder_to_hcart,
+    ensure_cached_snap_slice,
+    read_hcart_header,
+)
 from .config import APP_DATA_DIR
 from .tools import HydraToolRegistry
 
@@ -163,7 +169,7 @@ class HydraAgentEngine:
         self.load_error = ""
         self.load_s = 0.0
         self.prewarmed = 0
-        self.tail_thresh = 0.11
+        self.tail_thresh = 0.0
         self.mtp_k = 1
         self.use_ngram = True
 
@@ -178,6 +184,7 @@ class HydraAgentEngine:
 
         self._kv_tokens: List[int] = []
         self._prefix_snaps: Dict[str, Tuple[List[int], Any]] = {}
+        self._active_cartridge: Optional[Dict[str, Any]] = None
         self._last_tps = 0.0
         self._last_ttft = 0.0
 
@@ -266,7 +273,89 @@ class HydraAgentEngine:
             "ttft_s": round(self._last_ttft, 2),
             "tail_thresh": self.tail_thresh,
             "prewarmed": self.prewarmed,
+            "cartridge": self.active_cartridge_info(),
         }
+
+    def active_cartridge_info(self) -> Optional[Dict[str, Any]]:
+        c = self._active_cartridge
+        if not c:
+            return None
+        return {
+            "id": c["id"],
+            "name": c["name"],
+            "path": c["path"],
+            "n_tokens": c["n_tokens"],
+            "n_files": c["n_files"],
+            "size_mb": c["size_mb"],
+            "mount_ms": c["mount_ms"],
+        }
+
+    def mount_cartridge(self, hcart_path: Path) -> Dict[str, Any]:
+        p = hcart_path.resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Cartridge not found: {p}")
+        meta, off = read_hcart_header(p)
+        snap_slice = ensure_cached_snap_slice(p, meta, off)
+        with self._lock:
+            if not self.loaded or not self.h:
+                raise RuntimeError("HYDRA engine is still loading")
+            old = self._active_cartridge
+            if old and old.get("snap_ptr"):
+                self.lib.hydra7_free_state(old["snap_ptr"])
+                self._active_cartridge = None
+            t0 = time.perf_counter()
+            snap_ptr = self.lib.hydra7_load_state_file(self.h, str(snap_slice).encode("utf-8"))
+            if not snap_ptr:
+                raise RuntimeError("Failed to load HYDSNAP2 payload from cartridge")
+            self.lib.hydra7_restore_state(self.h, snap_ptr)
+            mount_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            prefix_ids = [int(x) for x in meta["token_ids"]]
+            self._kv_tokens = list(prefix_ids)
+            self._active_cartridge = {
+                "id": p.stem,
+                "name": meta.get("name", p.stem),
+                "path": str(p),
+                "n_tokens": len(prefix_ids),
+                "n_files": len(meta.get("files", [])),
+                "size_mb": round(p.stat().st_size / (1024 ** 2), 2),
+                "mount_ms": mount_ms,
+                "system_prefix": meta["system_prefix"],
+                "token_ids": prefix_ids,
+                "snap_ptr": snap_ptr,
+            }
+            return self.active_cartridge_info() or {}
+
+    def unmount_cartridge(self) -> None:
+        with self._lock:
+            old = self._active_cartridge
+            if old and old.get("snap_ptr") and self.lib:
+                self.lib.hydra7_free_state(old["snap_ptr"])
+            self._active_cartridge = None
+            self._kv_tokens = []
+
+    def bake_project_cartridge(
+        self,
+        root_dir: Path,
+        name: Optional[str] = None,
+        max_tokens: int = 5800,
+        auto_mount: bool = True,
+    ) -> Dict[str, Any]:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or root_dir.resolve().name or "project").strip()).strip("_").lower() or "project"
+        out_path = CARTRIDGES_DIR / f"{slug}.hcart"
+        with self._lock:
+            if not self.loaded or not self.h:
+                raise RuntimeError("HYDRA engine is still loading")
+            tools_blk = render_tools_block(self.tools.get_tools_for_mode("agent"))
+            res = bake_folder_to_hcart(
+                self.lib, self.h, self.tok, self.p_l0,
+                root_dir=root_dir, out_path=out_path, name=name or root_dir.resolve().name,
+                max_tokens=max_tokens, tools_block=tools_blk,
+            )
+        if auto_mount:
+            info = self.mount_cartridge(out_path)
+            res["mount_ms"] = info.get("mount_ms", 0.0)
+            res["mounted"] = True
+        return res
 
     def _sys_effort_key(self, effort: str) -> str:
         # Both Fast ("off") and Balanced ("low") share the SAME system prefix ("low") —
@@ -274,6 +363,8 @@ class HydraAgentEngine:
         return "high" if effort == "high" else "low"
 
     def build_system_prefix(self, mode: str, effort: str, tools_schema: List[Dict[str, Any]]) -> str:
+        if self._active_cartridge is not None:
+            return str(self._active_cartridge["system_prefix"])
         cfg = MODE_CONFIGS.get(mode, MODE_CONFIGS["agent"])
         sys_eff = self._sys_effort_key(effort)
         sys_parts = [f"Reasoning effort is set to {sys_eff}.", cfg["system"]]
@@ -396,6 +487,19 @@ class HydraAgentEngine:
             )
             self._kv_tokens = list(full_ids)
             return time.perf_counter() - t0, len(delta), True
+
+        # Tier 1.5: Mounted .hcart Neural State Cartridge (~50 ms VRAM restore -> 0% RAG, 0 re-prefill!)
+        if self._active_cartridge is not None:
+            c_ids = self._active_cartridge["token_ids"]
+            c_ptr = self._active_cartridge["snap_ptr"]
+            if len(full_ids) > len(c_ids) and full_ids[: len(c_ids)] == c_ids:
+                self.lib.hydra7_restore_state(self.h, c_ptr)
+                delta = np.array(full_ids[len(c_ids):], dtype=np.int32)
+                self.lib.hydra7_prefill_tokens(
+                    self.h, delta.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(delta), len(c_ids), self.p_l0
+                )
+                self._kv_tokens = list(full_ids)
+                return time.perf_counter() - t0, len(delta), True
 
         # Tier 2: Check RAM prefix snapshot (~12 ms restore -> instant New Thread!)
         key = f"{mode}:{self._sys_effort_key(effort)}"

@@ -1,0 +1,65 @@
+{
+  "vq512_base_2.19bpw": {
+    "bpw": 2.1875,
+    "experts_gib": 8.2,
+    "w_cos": 0.9595,
+    "y_cos": 0.95927,
+    "snr_db": 11.0
+  },
+  "vq512_blk64_2.38bpw": {
+    "bpw": 2.375,
+    "experts_gib": 8.91,
+    "w_cos": 0.96055,
+    "y_cos": 0.96016,
+    "snr_db": 11.12
+  },
+  "vq512_radial4_2.69bpw": {
+    "bpw": 2.6875,
+    "experts_gib": 10.08,
+    "w_cos": 0.97089,
+    "y_cos": 0.97099,
+    "snr_db": 12.41
+  },
+  "vq512_rot_sp0.5_2.35bpw": {
+    "bpw": 2.3475,
+    "experts_gib": 8.8,
+    "w_cos": 0.96206,
+    "y_cos": 0.96182,
+    "snr_db": 11.28
+  },
+  "vq512_rot_sp1.0_2.51bpw": {
+    "bpw": 2.5075,
+    "experts_gib": 9.4,
+    "w_cos": 0.96363,
+    "y_cos": 0.96332,
+    "snr_db": 11.46
+  },
+  "vq512_orig_sp1.0_2.51bpw": {
+    "bpw": 2.5075,
+    "experts_gib": 9.4,
+    "w_cos": 0.96315,
+    "y_cos": 0.96291,
+    "snr_db": 11.41
+  },
+  "vq512_rot_sp2.0_2.83bpw": {
+    "bpw": 2.8275,
+    "experts_gib": 10.6,
+    "w_cos": 0.96607,
+    "y_cos": 0.96583,
+    "snr_db": 11.75
+  },
+  "vq512_res1bit_3.25bpw": {
+    "bpw": 3.25,
+    "experts_gib": 12.19,
+    "w_cos": 0.98647,
+    "y_cos": 0.98635,
+    "snr_db": 15.69
+  },
+  "vq512_res2bit_4.25bpw": {
+    "bpw": 4.25,
+    "experts_gib": 15.94,
+    "w_cos": 0.99521,
+    "y_cos": 0.9952,
+    "snr_db": 20.17
+  }
+}
