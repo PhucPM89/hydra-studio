@@ -6,7 +6,8 @@
 
 ## Highlights
 
-### 1. HYDRA v14 Inference Engine (`kernels/`)
+### 1. HYDRA v15 Inference Engine (`kernels/`)
+- **Macro-Batched Prefill (`PB = 16`, Zero VGPR Spill, `HYDRA_PREFILL_B` toggle)**: unrolled scalar-register Q4/Q8 prefill kernels (`a0..a7` / `m0..m7`), snap-free conv kernels, and 16-token coalesced T2/T3 MoE dispatch keeping all 4 `FILE_FLAG_NO_BUFFERING` NVMe handles saturated. Cuts prefill `nvme_wait_ms` by **`4.37×`** (`5,409 → 1,238 ms`), raises prefill throughput **`30.5 → 43.5 tok/s` (`1.43×`)** at `512` tok and **`32.3 → 42.3 tok/s` (`1.31×`)** at `2,048` tok inside the **exact same `3.104 GiB` VRAM** (`single-batch cos = 0.99883`, `top1` exact).
 - **Zero-SDK Direct OpenCL RDNA1 Wave32**: loads `OpenCL.dll` directly via `LoadLibraryA`, isolates the discrete GPU (`CL_DEVICE_HOST_UNIFIED_MEMORY == 0`) so integrated Vega 8 stays at `0%`.
 - **3-Tier Exclusive Memory Pool**:
   - **T1 (RX 5500M 4 GB GDDR6 — hard-capped at `~3.10 GiB`)**: Q4_0 Core + Q4_0 LM-Head + 1,730 hot VQ512 experts + **Q8-Key / Q4-Value Quantized GQA KV-Cache (`32,768` context — `4×` larger than FP16 8K inside the exact same 3.10 GiB VRAM!)**.
@@ -91,6 +92,17 @@ Measured with `Q8-K / Q4-V` KV-cache (`32,768` ctx) on RX 5500M 4 GB (`22 CUs`).
   - Full bake (cold base checkpoint saved at ~75%): **`344.73 s`** (`98.1 MiB`)
   - Incremental Delta-Refresh after editing `z_feature.py`: **`88.93 s`** (**`3.88×` faster**, reused **`2,878 / 4,002`** cold tokens in `~65 ms`)
   - Mount time: **`29.9 ms`** · Verified verbatim recall: **hot edit (`OMEGA_QUANTUM_99`, `64`) = `True`** and **cold base (`.hydra_studio`) = `True`**
+
+### 5. HYDRA v15: Macro-Batched Prefill (`PB = 16` vs `PB = 4`, `exp30_v15_prefill_gate.py`)
+
+Measured with `Q8-K / Q4-V` (`32,768` ctx) inside the exact same **`3.104 GiB` VRAM** (`T1=1,730`, `Vega 8 = 0%`). Single-batch parity (`16` tok, `vram_slots=0`): **`cos = 0.9988345`**, **`top1` exact (`271 == 271`)**.
+
+| Prompt Tokens | `PB = 4` Wall (`tok/s`) | **`PB = 16` Wall (`tok/s`)** | Speedup | `gpu_ms` | `nvme_wait_ms` | `cos` |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`512`** | `16.79 s` (`30.50`) | **`11.77 s` (`43.49`)** | **`1.43×`** | `7,664 →` **`4,752 ms`** (`1.61×`) | `1,375 →` **`376 ms`** (`3.66×`) | `0.9879` (`top1` exact) |
+| **`2,048`** | `63.45 s` (`32.28`) | **`48.38 s` (`42.33`)** | **`1.31×`** | `35,548 →` **`24,607 ms`** (`1.44×`) | `5,409 →` **`1,238 ms`** (`4.37×`) | `0.9944` |
+
+*(Decode/verify stays on the untouched `MAX_B = 4` path with zero latency regression. Explicit scalar accumulators `a0..a7` / `m0..m7` avoid AMD RDNA1 dynamic-array VGPR spilling.)*
 
 ### 2. HYDRA IDE — Desktop & Cloud AI Agent (`hydra_studio/`)
 - **VS Code-Style 3-Pane Resizable Desktop App** (`hydra_desktop.py`, `HYDRA_Desktop.vbs` silent launcher):

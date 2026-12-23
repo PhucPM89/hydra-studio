@@ -1543,3 +1543,254 @@ __kernel void gqa_flash_splitk_stage2_q84(
     attn_out[u * 4096 + hq * 256 + i] = val * g;
 }
 )CL";
+
+static const char* QWEN4_HYDRA_CL_V15_PART10 = R"CL(
+// ----------------------------------------------------------------------------
+// 21. HYDRA v15: Macro-Batched Prefill Kernels (B <= 16, ZERO VGPR Spill!)
+//     Uses explicit scalar accumulators a0..a7 (NO dynamic array indexing!)
+//     so AMD LLVM keeps 100% in VGPRs -> 0 bytes scratch spill!
+// ----------------------------------------------------------------------------
+__kernel void gemm_q4_soa_prefill(
+    __global const uchar* W_buf,
+    const ulong d_byte_off,
+    __global const float* X,
+    __global float* Y,
+    const int M,
+    const int K,
+    const int B,
+    const float out_scale,
+    const int add_to_y)
+{
+    const int lid  = get_local_id(0);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+    const int row  = get_group_id(0) * 8 + wave;
+    if (row >= M) return;
+
+    const int n_blocks = K >> 5;
+    const int blk_lane = lane >> 2;
+    const int sub_lane = lane & 3;
+    const int K4       = K >> 2;
+
+    __global const uchar4* q0 = ((__global const uchar4*)W_buf) + (ulong)row * (ulong)(K >> 3);
+    __global const half*   d0 = ((__global const half*)(W_buf + d_byte_off)) + (ulong)row * (ulong)n_blocks;
+    __global const float4* X4 = (__global const float4*)X;
+    const float4 v8 = (float4)(8.0f);
+
+    __local float red[8][32];
+
+    for (int u0 = 0; u0 < B; u0 += 8) {
+        const int tb = min(8, B - u0);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (int b = blk_lane; b < n_blocks; b += 8) {
+            int qidx  = (b << 2) + sub_lane;
+            int xlo_i = (b << 3) + sub_lane;
+            int xhi_i = xlo_i + 4;
+            uchar4 c0 = q0[qidx];
+            float  sc = vload_half(b, d0);
+            float4 wl = convert_float4(c0 & (uchar4)0x0F) - v8;
+            float4 wh = convert_float4(c0 >> 4)           - v8;
+
+            a0 = fma(sc, dot(wl, X4[(u0 + 0) * K4 + xlo_i]) + dot(wh, X4[(u0 + 0) * K4 + xhi_i]), a0);
+            if (tb > 1) a1 = fma(sc, dot(wl, X4[(u0 + 1) * K4 + xlo_i]) + dot(wh, X4[(u0 + 1) * K4 + xhi_i]), a1);
+            if (tb > 2) a2 = fma(sc, dot(wl, X4[(u0 + 2) * K4 + xlo_i]) + dot(wh, X4[(u0 + 2) * K4 + xhi_i]), a2);
+            if (tb > 3) a3 = fma(sc, dot(wl, X4[(u0 + 3) * K4 + xlo_i]) + dot(wh, X4[(u0 + 3) * K4 + xhi_i]), a3);
+            if (tb > 4) a4 = fma(sc, dot(wl, X4[(u0 + 4) * K4 + xlo_i]) + dot(wh, X4[(u0 + 4) * K4 + xhi_i]), a4);
+            if (tb > 5) a5 = fma(sc, dot(wl, X4[(u0 + 5) * K4 + xlo_i]) + dot(wh, X4[(u0 + 5) * K4 + xhi_i]), a5);
+            if (tb > 6) a6 = fma(sc, dot(wl, X4[(u0 + 6) * K4 + xlo_i]) + dot(wh, X4[(u0 + 6) * K4 + xhi_i]), a6);
+            if (tb > 7) a7 = fma(sc, dot(wl, X4[(u0 + 7) * K4 + xlo_i]) + dot(wh, X4[(u0 + 7) * K4 + xhi_i]), a7);
+        }
+
+        #define STORE_A(k, av) if (tb > (k)) { \
+            float s = wave32_reduce(red[wave], lane, (av)); \
+            if (lane == 0) { int yi = (u0 + (k)) * M + row; if (add_to_y) Y[yi] += s * out_scale; else Y[yi] = s * out_scale; } \
+        }
+        STORE_A(0, a0); STORE_A(1, a1); STORE_A(2, a2); STORE_A(3, a3);
+        STORE_A(4, a4); STORE_A(5, a5); STORE_A(6, a6); STORE_A(7, a7);
+        #undef STORE_A
+    }
+}
+
+__kernel void gemm_q8_soa_prefill(
+    __global const uchar* W_buf,
+    const ulong d_byte_off,
+    __global const float* X,
+    __global float* Y,
+    const int M,
+    const int K,
+    const int B,
+    const float out_scale,
+    const int add_to_y)
+{
+    const int lid  = get_local_id(0);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+    const int row  = get_group_id(0) * 8 + wave;
+    if (row >= M) return;
+
+    const int n_blocks = K >> 5;
+    const int blk_lane = lane >> 2;
+    const int sub_lane = lane & 3;
+    const int K4       = K >> 2;
+
+    __global const char8*  q0 = ((__global const char8*)W_buf) + (ulong)row * (ulong)(K >> 3);
+    __global const half*   d0 = ((__global const half*)(W_buf + d_byte_off)) + (ulong)row * (ulong)n_blocks;
+    __global const float4* X4 = (__global const float4*)X;
+
+    __local float red[8][32];
+
+    for (int u0 = 0; u0 < B; u0 += 8) {
+        const int tb = min(8, B - u0);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (int b = blk_lane; b < n_blocks; b += 8) {
+            int qidx = (b << 2) + sub_lane;
+            int xidx = qidx << 1;
+            char8  c0 = q0[qidx];
+            float  sc = vload_half(b, d0);
+            float4 w0 = convert_float4(c0.lo);
+            float4 w1 = convert_float4(c0.hi);
+
+            a0 = fma(sc, dot(w0, X4[(u0 + 0) * K4 + xidx]) + dot(w1, X4[(u0 + 0) * K4 + xidx + 1]), a0);
+            if (tb > 1) a1 = fma(sc, dot(w0, X4[(u0 + 1) * K4 + xidx]) + dot(w1, X4[(u0 + 1) * K4 + xidx + 1]), a1);
+            if (tb > 2) a2 = fma(sc, dot(w0, X4[(u0 + 2) * K4 + xidx]) + dot(w1, X4[(u0 + 2) * K4 + xidx + 1]), a2);
+            if (tb > 3) a3 = fma(sc, dot(w0, X4[(u0 + 3) * K4 + xidx]) + dot(w1, X4[(u0 + 3) * K4 + xidx + 1]), a3);
+            if (tb > 4) a4 = fma(sc, dot(w0, X4[(u0 + 4) * K4 + xidx]) + dot(w1, X4[(u0 + 4) * K4 + xidx + 1]), a4);
+            if (tb > 5) a5 = fma(sc, dot(w0, X4[(u0 + 5) * K4 + xidx]) + dot(w1, X4[(u0 + 5) * K4 + xidx + 1]), a5);
+            if (tb > 6) a6 = fma(sc, dot(w0, X4[(u0 + 6) * K4 + xidx]) + dot(w1, X4[(u0 + 6) * K4 + xidx + 1]), a6);
+            if (tb > 7) a7 = fma(sc, dot(w0, X4[(u0 + 7) * K4 + xidx]) + dot(w1, X4[(u0 + 7) * K4 + xidx + 1]), a7);
+        }
+
+        #define STORE_A(k, av) if (tb > (k)) { \
+            float s = wave32_reduce(red[wave], lane, (av)); \
+            if (lane == 0) { int yi = (u0 + (k)) * M + row; if (add_to_y) Y[yi] += s * out_scale; else Y[yi] = s * out_scale; } \
+        }
+        STORE_A(0, a0); STORE_A(1, a1); STORE_A(2, a2); STORE_A(3, a3);
+        STORE_A(4, a4); STORE_A(5, a5); STORE_A(6, a6); STORE_A(7, a7);
+        #undef STORE_A
+    }
+}
+
+__kernel void hc_up_gate_mean_q4_fused_prefill(
+    __global const uchar* W_up_q4,
+    const ulong d_byte_off,
+    __global const float* lo_inj,
+    __global const float* xn,
+    __global float* mixed,
+    const int down_M,
+    const int B)
+{
+    const int lid  = get_local_id(0);
+    const int wave = lid >> 5;
+    const int lane = lid & 31;
+    const int d    = get_group_id(0) * 8 + wave;
+
+    const int b        = lane >> 2;
+    const int sub_lane = lane & 3;
+    const int qidx     = lane;
+    const int xlo_i    = (b << 3) + sub_lane;
+    const int xhi_i    = xlo_i + 4;
+    const float4 v8    = (float4)(8.0f);
+
+    __global const uchar4* qs_base = (__global const uchar4*)W_up_q4;
+    __global const half*   ds_base = (__global const half*)(W_up_q4 + d_byte_off);
+    __local float lo_lds[8][256];
+    __local float red[8][32];
+
+    for (int u0 = 0; u0 < B; u0 += 8) {
+        const int tb = min(8, B - u0);
+        for (int u = 0; u < tb; ++u) {
+            lo_lds[u][lid] = silu_f(lo_inj[(u0 + u) * down_M + lid]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (d < 2048) {
+            float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+            float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
+
+            for (int s = 0; s < 4; ++s) {
+                int row = s * 2048 + d;
+                uchar4 c  = qs_base[(ulong)row * 32ul + (ulong)qidx];
+                float  sc = vload_half(b, ds_base + (ulong)row * 8ul);
+                float4 wl = convert_float4(c & (uchar4)0x0F) - v8;
+                float4 wh = convert_float4(c >> 4)           - v8;
+
+                #define DO_U(k, mv) if (tb > (k)) { \
+                    __local const float4* lu = (__local const float4*)lo_lds[(k)]; \
+                    float gu = wave32_reduce(red[wave], lane, sc * (dot(wl, lu[xlo_i]) + dot(wh, lu[xhi_i]))); \
+                    if (lane == 0) mv = fma(xn[((u0 + (k)) * 4 + s) * 2048 + d], sigmoid_f(gu), mv); \
+                }
+                DO_U(0, m0); DO_U(1, m1); DO_U(2, m2); DO_U(3, m3);
+                DO_U(4, m4); DO_U(5, m5); DO_U(6, m6); DO_U(7, m7);
+                #undef DO_U
+            }
+            if (lane == 0) {
+                mixed[(u0 + 0) * 2048 + d] = 0.25f * m0;
+                if (tb > 1) mixed[(u0 + 1) * 2048 + d] = 0.25f * m1;
+                if (tb > 2) mixed[(u0 + 2) * 2048 + d] = 0.25f * m2;
+                if (tb > 3) mixed[(u0 + 3) * 2048 + d] = 0.25f * m3;
+                if (tb > 4) mixed[(u0 + 4) * 2048 + d] = 0.25f * m4;
+                if (tb > 5) mixed[(u0 + 5) * 2048 + d] = 0.25f * m5;
+                if (tb > 6) mixed[(u0 + 6) * 2048 + d] = 0.25f * m6;
+                if (tb > 7) mixed[(u0 + 7) * 2048 + d] = 0.25f * m7;
+            }
+        }
+        if (u0 + 8 < B) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+__kernel void ple_conv_inject_prefill(
+    __global float* res_hc,
+    __global const float* gated_ple,
+    __global const float* normed,
+    __global float* hist,
+    __global const float* w_conv,
+    const int hc_dim,
+    const int B)
+{
+    const int i = get_global_id(0);
+    if (i >= hc_dim) return;
+    float h[9];
+    for (int t = 0; t < 9; ++t) h[t] = hist[t * hc_dim + i];
+    __global const float* w = w_conv + (ulong)i * 4ul;
+    float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (int u = 0; u < B; ++u) {
+        int off = u * hc_dim + i;
+        float cur = normed[off];
+        float y = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * cur;
+        for (int t = 0; t < 8; ++t) h[t] = h[t + 1];
+        h[8] = cur;
+        res_hc[off] += gated_ple[off] + silu_f(y);
+    }
+    for (int t = 0; t < 9; ++t) hist[t * hc_dim + i] = h[t];
+}
+
+__kernel void gdn_conv1d_silu_prefill(
+    __global const float* qkvz,
+    __global float* conv_state,
+    __global const float* w_conv,
+    __global float* conv_out,
+    const int channels,
+    const int B)
+{
+    const int i = get_global_id(0);
+    if (i >= channels) return;
+    float c0 = conv_state[0 * channels + i];
+    float c1 = conv_state[1 * channels + i];
+    float c2 = conv_state[2 * channels + i];
+    __global const float* w = w_conv + (ulong)i * 4ul;
+    float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (int u = 0; u < B; ++u) {
+        float c3 = qkvz[u * 12288 + i];
+        float y = w0 * c0 + w1 * c1 + w2 * c2 + w3 * c3;
+        c0 = c1; c1 = c2; c2 = c3;
+        conv_out[u * channels + i] = silu_f(y);
+    }
+    conv_state[0 * channels + i] = c0;
+    conv_state[1 * channels + i] = c1;
+    conv_state[2 * channels + i] = c2;
+}
+)CL";

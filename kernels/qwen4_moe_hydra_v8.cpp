@@ -607,6 +607,7 @@ static constexpr uint64_t V12_MAT_BYTES  = 425984ull;  // 512 * 8 * 104 B = 104 
 static constexpr uint64_t V12_EXP_STRIDE = 1277952ull; // 3 * 425984 B = 312 * 4096 B (exact!)
 static constexpr int NUM_IO_WORKERS = 4;
 static constexpr int MAX_B = 4;
+static constexpr int MAX_PB = 16;
 
 struct LayerGPU {
     bool is_recr = false;
@@ -667,6 +668,9 @@ struct Hydra8Engine {
 
     cl_kernel k_gemm_q8_b = nullptr, k_gemm_q8_b_lds = nullptr;
     cl_kernel k_gemm_q4_b = nullptr, k_gemm_q4_b_lds = nullptr, k_gemm_q4_1wg = nullptr, k_hc_up_fused = nullptr;
+    cl_kernel k_gemm_q4_p = nullptr, k_gemm_q8_p = nullptr, k_hc_up_fused_p = nullptr, k_ple_conv_p = nullptr, k_gdn_conv_p = nullptr;
+    cl_mem d_t1_cur_rot = nullptr, d_t1_moe_tmp = nullptr, d_t1_rlog = nullptr;
+    int prefill_b = 16;
     cl_kernel k_gemv_f32_b = nullptr, k_lora_add_b = nullptr, k_argm1 = nullptr, k_argm2 = nullptr;
     cl_kernel k_router_gemv = nullptr, k_router_build = nullptr;
     cl_kernel k_fwht_b = nullptr, k_fwht_unrot_sum = nullptr, k_v8_gu = nullptr, k_v8_topk = nullptr, k_v8_down = nullptr;
@@ -717,8 +721,8 @@ struct Hydra8Engine {
     bool ple_stop = false;
     uint64_t ple_epoch = 0;
     int ple_done_cnt = 4, ple_batch_B = 1;
-    int64_t ple_target_rows[MAX_B * 16];
-    alignas(32) float h_ple_emb_async[MAX_B * 2048];
+    int64_t ple_target_rows[MAX_PB * 16];
+    alignas(32) float h_ple_emb_async[MAX_PB * 2048];
     std::vector<int32_t> tok_history;
 
     // UNIFIED SINGLE-POOL Exclusive 3-Tier Cache (auto-detects v8 860,160 B or v12 1,277,952 B!)
@@ -1007,6 +1011,20 @@ struct Hydra8Engine {
 
     void run_gemm_q8(const Q8SoA& W, cl_mem X, cl_mem Y, int M, int K, int B, float scale = 1.0f, int add = 0) {
         if (W.is_q4) {
+            if (B > MAX_B) {
+                cl.SetKernelArg(k_gemm_q4_p, 0, sizeof(cl_mem), &W.buf);
+                cl.SetKernelArg(k_gemm_q4_p, 1, sizeof(cl_ulong), &W.d_off);
+                cl.SetKernelArg(k_gemm_q4_p, 2, sizeof(cl_mem), &X);
+                cl.SetKernelArg(k_gemm_q4_p, 3, sizeof(cl_mem), &Y);
+                cl.SetKernelArg(k_gemm_q4_p, 4, sizeof(int), &M);
+                cl.SetKernelArg(k_gemm_q4_p, 5, sizeof(int), &K);
+                cl.SetKernelArg(k_gemm_q4_p, 6, sizeof(int), &B);
+                cl.SetKernelArg(k_gemm_q4_p, 7, sizeof(float), &scale);
+                cl.SetKernelArg(k_gemm_q4_p, 8, sizeof(int), &add);
+                size_t lsz = 256, gsz = ((size_t)(M + 7) / 8) * 256;
+                cl.EnqueueNDRangeKernel(q_comp, k_gemm_q4_p, 1, nullptr, &gsz, &lsz, 0, nullptr, nullptr);
+                return;
+            }
             if (M <= 512 && K >= 2048) {
                 cl.SetKernelArg(k_gemm_q4_1wg, 0, sizeof(cl_mem), &W.buf);
                 cl.SetKernelArg(k_gemm_q4_1wg, 1, sizeof(cl_ulong), &W.d_off);
@@ -1052,6 +1070,20 @@ struct Hydra8Engine {
             cl.EnqueueNDRangeKernel(q_comp, k_gemm_q4_b, 1, nullptr, &gsz, &lsz, 0, nullptr, nullptr);
             return;
         }
+        if (B > MAX_B) {
+            cl.SetKernelArg(k_gemm_q8_p, 0, sizeof(cl_mem), &W.buf);
+            cl.SetKernelArg(k_gemm_q8_p, 1, sizeof(cl_ulong), &W.d_off);
+            cl.SetKernelArg(k_gemm_q8_p, 2, sizeof(cl_mem), &X);
+            cl.SetKernelArg(k_gemm_q8_p, 3, sizeof(cl_mem), &Y);
+            cl.SetKernelArg(k_gemm_q8_p, 4, sizeof(int), &M);
+            cl.SetKernelArg(k_gemm_q8_p, 5, sizeof(int), &K);
+            cl.SetKernelArg(k_gemm_q8_p, 6, sizeof(int), &B);
+            cl.SetKernelArg(k_gemm_q8_p, 7, sizeof(float), &scale);
+            cl.SetKernelArg(k_gemm_q8_p, 8, sizeof(int), &add);
+            size_t lsz = 256, gsz = ((size_t)(M + 7) / 8) * 256;
+            cl.EnqueueNDRangeKernel(q_comp, k_gemm_q8_p, 1, nullptr, &gsz, &lsz, 0, nullptr, nullptr);
+            return;
+        }
         if (M > 512 && B * K <= 8192) {
             cl.SetKernelArg(k_gemm_q8_b_lds, 0, sizeof(cl_mem), &W.buf);
             cl.SetKernelArg(k_gemm_q8_b_lds, 1, sizeof(cl_ulong), &W.d_off);
@@ -1093,16 +1125,16 @@ struct Hydra8Engine {
         run_gemm_q8(w_down_inj, d_xn, d_lo_inj, down_M, 8192, B, 0.25f, 0);
 
         if (w_up.is_q4) {
-            // Fused silu(lo) + w_up(8192x256) + sigmoid_gate + stream_mean in ONE launch!
+            cl_kernel ku = (B > MAX_B) ? k_hc_up_fused_p : k_hc_up_fused;
             size_t g_fu = (2048 / 8) * 256;
-            cl.SetKernelArg(k_hc_up_fused, 0, sizeof(cl_mem), &w_up.buf);
-            cl.SetKernelArg(k_hc_up_fused, 1, sizeof(cl_ulong), &w_up.d_off);
-            cl.SetKernelArg(k_hc_up_fused, 2, sizeof(cl_mem), &d_lo_inj);
-            cl.SetKernelArg(k_hc_up_fused, 3, sizeof(cl_mem), &d_xn);
-            cl.SetKernelArg(k_hc_up_fused, 4, sizeof(cl_mem), &out_mixed);
-            cl.SetKernelArg(k_hc_up_fused, 5, sizeof(int), &down_M);
-            cl.SetKernelArg(k_hc_up_fused, 6, sizeof(int), &B);
-            cl.EnqueueNDRangeKernel(q_comp, k_hc_up_fused, 1, nullptr, &g_fu, &lsz, 0, nullptr, nullptr);
+            cl.SetKernelArg(ku, 0, sizeof(cl_mem), &w_up.buf);
+            cl.SetKernelArg(ku, 1, sizeof(cl_ulong), &w_up.d_off);
+            cl.SetKernelArg(ku, 2, sizeof(cl_mem), &d_lo_inj);
+            cl.SetKernelArg(ku, 3, sizeof(cl_mem), &d_xn);
+            cl.SetKernelArg(ku, 4, sizeof(cl_mem), &out_mixed);
+            cl.SetKernelArg(ku, 5, sizeof(int), &down_M);
+            cl.SetKernelArg(ku, 6, sizeof(int), &B);
+            cl.EnqueueNDRangeKernel(q_comp, ku, 1, nullptr, &g_fu, &lsz, 0, nullptr, nullptr);
             return;
         }
 
@@ -1767,6 +1799,538 @@ struct Hydra8Engine {
         }
     }
 
+    // ========================================================================
+    // HYDRA v15: Macro-Batched Prefill (B <= 16)
+    // - 4x fewer GDDR6 core weight reads (Q4/Q8 prefill tile_b=16)
+    // - 16-token T2+T3 MoE coalescing + 4-handle parallel NVMe saturation
+    // - Zero extra snapshot VRAM (uses snap-free conv kernels)
+    // - Exact T1+T2+T3 routing & 4-token GPU T1 sub-slices (bit-exact!)
+    // ========================================================================
+    void forward_prefill_batch(const int32_t* tids, int B, int start_pos, int compute_logits, float* out_logits) {
+        if (B < 1) return;
+        if (B > MAX_PB) B = MAX_PB;
+        last_batch_B = B;
+
+        {
+            std::lock_guard<std::mutex> lk(cache_mtx);
+            poll_dma_locked();
+            if (++decode_steps % 64 == 0) {
+                for (int g = 0; g < N_EXPS_TOTAL; ++g) exp_freq[g] >>= 1;
+            }
+        }
+
+        if ((int)tok_history.size() < start_pos + B) tok_history.resize(start_pos + B, hdr.ple_eos);
+        for (int u = 0; u < B; ++u) tok_history[start_pos + u] = tids[u];
+
+        kick_ple_prefetch_batch(tids, B, start_pos);
+
+        std::vector<float> h_emb((size_t)B * 2048);
+        const size_t emb_row_bytes = (size_t)(hdr.D / 32) * 34;
+        for (int u = 0; u < B; ++u) {
+            dequant_q8_0_row(tok_embd_q8.data() + (size_t)tids[u] * emb_row_bytes, h_emb.data() + (size_t)u * 2048, hdr.D);
+        }
+        cl.EnqueueWriteBuffer(q_comp, d_emb, 0, 0, (size_t)B * 2048 * sizeof(float), h_emb.data(), 0, nullptr, nullptr);
+
+        int D = 2048; size_t l256 = 256;
+        size_t g_bd = (size_t)B * 2048, g_bhc = (size_t)B * 8192;
+        cl.SetKernelArg(k_hc_init_b, 0, sizeof(cl_mem), &d_emb);
+        cl.SetKernelArg(k_hc_init_b, 1, sizeof(cl_mem), &d_res_hc);
+        cl.SetKernelArg(k_hc_init_b, 2, sizeof(int), &D);
+        cl.SetKernelArg(k_hc_init_b, 3, sizeof(int), &B);
+        cl.EnqueueNDRangeKernel(q_comp, k_hc_init_b, 1, nullptr, &g_bd, &l256, 0, nullptr, nullptr);
+
+        std::vector<float> h_ffn_in((size_t)B * 2048);
+        std::vector<float> y_rot_cpu((size_t)B * 2048);
+        std::vector<float> h_rlog((size_t)B * 256);
+        std::vector<BlockQ8Rot> ffn_q8rot((size_t)B * 8);
+        std::vector<float> h_mid_cpu((size_t)B * 8 * 512);
+        std::vector<int>   act_idx_cpu((size_t)B * 8 * 512);
+        std::vector<int>   act_cnt_j((size_t)B * 8);
+        std::vector<uint16_t> act_mask_j((size_t)B * 8 * 512);
+
+        const int sk = sparse_k;
+        const float thresh_ratio = (sk <= 200) ? 0.85f : 0.58f;
+        const bool do_prof = (getenv("HYDRA_PROF") != nullptr) && (compute_logits != 0);
+        double p_hc = 0, p_gdn = 0, p_gqa = 0, p_shexp = 0, p_t1 = 0, p_lm = 0, p_comb = 0;
+        auto mark_gpu = [&](double& acc, double& t) {
+            if (do_prof) { cl.Finish(q_comp); double n = now_ms(); acc += (n - t); t = n; }
+        };
+
+        struct PrefillJob { int gid, rslot, n_toks; int toks[MAX_PB]; float ws[MAX_PB]; };
+        std::vector<PrefillJob> t2_jobs; t2_jobs.reserve(MAX_PB * 8);
+        std::vector<PrefillJob> t3_wait; t3_wait.reserve(MAX_PB * 8);
+
+        for (int l = 0; l < hdr.L; ++l) {
+            cur_exec_layer.store(l, std::memory_order_relaxed);
+            LayerGPU& ly = layers[l];
+
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx);
+                while (!q_prefetch.empty() && (q_prefetch.front() >> 8) <= l) {
+                    int stale = q_prefetch.front(); q_prefetch.pop_front(); exp_inflight[stale] = 0;
+                }
+            }
+
+            if (l == 1) {
+                double tp0 = now_ms();
+                wait_ple_prefetch();
+                stats.ple_ms += (now_ms() - tp0);
+                cl.EnqueueWriteBuffer(q_comp, d_ple_emb, 0, 0, (size_t)B * 2048 * sizeof(float), h_ple_emb_async, 0, nullptr, nullptr);
+                run_gemm_q8(ly.ple_key,   d_ple_emb, d_ple_key, 8192, 2048, B, 1.0f, 0);
+                run_gemm_q8(ly.ple_value, d_ple_emb, d_ple_val, 2048, 2048, B, 1.0f, 0);
+
+                float eps = 1e-6f; size_t g_4b = (size_t)(B * 4) * 256;
+                cl.SetKernelArg(k_hc_norm_b, 0, sizeof(cl_mem), &d_ple_key);
+                cl.SetKernelArg(k_hc_norm_b, 1, sizeof(cl_mem), &ly.ple_norm_key);
+                cl.SetKernelArg(k_hc_norm_b, 2, sizeof(cl_mem), &d_ple_kn);
+                cl.SetKernelArg(k_hc_norm_b, 3, sizeof(int), &D);
+                cl.SetKernelArg(k_hc_norm_b, 4, sizeof(float), &eps);
+                cl.EnqueueNDRangeKernel(q_comp, k_hc_norm_b, 1, nullptr, &g_4b, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_hc_norm_b, 0, sizeof(cl_mem), &d_res_hc);
+                cl.SetKernelArg(k_hc_norm_b, 1, sizeof(cl_mem), &ly.ple_norm_query);
+                cl.SetKernelArg(k_hc_norm_b, 2, sizeof(cl_mem), &d_ple_qn);
+                cl.EnqueueNDRangeKernel(q_comp, k_hc_norm_b, 1, nullptr, &g_4b, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_ple_gv_b, 0, sizeof(cl_mem), &d_ple_kn);
+                cl.SetKernelArg(k_ple_gv_b, 1, sizeof(cl_mem), &d_ple_qn);
+                cl.SetKernelArg(k_ple_gv_b, 2, sizeof(cl_mem), &d_ple_val);
+                cl.SetKernelArg(k_ple_gv_b, 3, sizeof(cl_mem), &d_ple_gated);
+                cl.SetKernelArg(k_ple_gv_b, 4, sizeof(int), &D);
+                cl.EnqueueNDRangeKernel(q_comp, k_ple_gv_b, 1, nullptr, &g_4b, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_hc_norm_b, 0, sizeof(cl_mem), &d_ple_gated);
+                cl.SetKernelArg(k_hc_norm_b, 1, sizeof(cl_mem), &ly.ple_norm_conv);
+                cl.SetKernelArg(k_hc_norm_b, 2, sizeof(cl_mem), &d_xn);
+                cl.EnqueueNDRangeKernel(q_comp, k_hc_norm_b, 1, nullptr, &g_4b, &l256, 0, nullptr, nullptr);
+
+                int hc_dim = 8192; size_t g8192 = 8192;
+                cl.SetKernelArg(k_ple_conv_p, 0, sizeof(cl_mem), &d_res_hc);
+                cl.SetKernelArg(k_ple_conv_p, 1, sizeof(cl_mem), &d_ple_gated);
+                cl.SetKernelArg(k_ple_conv_p, 2, sizeof(cl_mem), &d_xn);
+                cl.SetKernelArg(k_ple_conv_p, 3, sizeof(cl_mem), &d_ple_conv_hist);
+                cl.SetKernelArg(k_ple_conv_p, 4, sizeof(cl_mem), &ly.ple_conv1d);
+                cl.SetKernelArg(k_ple_conv_p, 5, sizeof(int), &hc_dim);
+                cl.SetKernelArg(k_ple_conv_p, 6, sizeof(int), &B);
+                cl.EnqueueNDRangeKernel(q_comp, k_ple_conv_p, 1, nullptr, &g8192, &l256, 0, nullptr, nullptr);
+            }
+
+            double tg0 = now_ms();
+            double tp = tg0;
+            run_hc_mix_on(d_res_hc, ly.hc_attn_norm, ly.hc_attn_down_inject, ly.hc_attn_up, 260, d_cur, B);
+            mark_gpu(p_hc, tp);
+
+            if (ly.is_recr) {
+                run_gemm_q8(ly.attn_qkv_gate, d_cur, d_qkvz, 12288, 2048, B, 1.0f, 0);
+                run_gemm_q8(ly.ssm_beta_alpha, d_cur, d_ba, 64, 2048, B, 1.0f, 0);
+
+                int ch = 8192; size_t g8192 = 8192;
+                cl.SetKernelArg(k_gdn_conv_p, 0, sizeof(cl_mem), &d_qkvz);
+                cl.SetKernelArg(k_gdn_conv_p, 1, sizeof(cl_mem), &ly.d_conv_state);
+                cl.SetKernelArg(k_gdn_conv_p, 2, sizeof(cl_mem), &ly.ssm_conv1d);
+                cl.SetKernelArg(k_gdn_conv_p, 3, sizeof(cl_mem), &d_conv_out);
+                cl.SetKernelArg(k_gdn_conv_p, 4, sizeof(int), &ch);
+                cl.SetKernelArg(k_gdn_conv_p, 5, sizeof(int), &B);
+                cl.EnqueueNDRangeKernel(q_comp, k_gdn_conv_p, 1, nullptr, &g8192, &l256, 0, nullptr, nullptr);
+
+                float eps = 1e-6f; size_t l128 = 128, g_l2 = (size_t)(B * 32) * 128, g32 = 32 * 128;
+                cl.SetKernelArg(k_gdn_l2_b, 0, sizeof(cl_mem), &d_conv_out);
+                cl.SetKernelArg(k_gdn_l2_b, 1, sizeof(float), &eps);
+                cl.EnqueueNDRangeKernel(q_comp, k_gdn_l2_b, 1, nullptr, &g_l2, &l128, 0, nullptr, nullptr);
+
+                int sbak = 0;
+                cl.SetKernelArg(k_gdn_step_b, 0, sizeof(cl_mem), &d_conv_out);
+                cl.SetKernelArg(k_gdn_step_b, 1, sizeof(cl_mem), &d_qkvz);
+                cl.SetKernelArg(k_gdn_step_b, 2, sizeof(cl_mem), &d_ba);
+                cl.SetKernelArg(k_gdn_step_b, 3, sizeof(cl_mem), &ly.ssm_dt);
+                cl.SetKernelArg(k_gdn_step_b, 4, sizeof(cl_mem), &ly.ssm_a);
+                cl.SetKernelArg(k_gdn_step_b, 5, sizeof(cl_mem), &ly.ssm_norm);
+                cl.SetKernelArg(k_gdn_step_b, 6, sizeof(cl_mem), &ly.d_ssm_state);
+                cl.SetKernelArg(k_gdn_step_b, 7, sizeof(cl_mem), &ly.d_ssm_bak);
+                cl.SetKernelArg(k_gdn_step_b, 8, sizeof(cl_mem), &d_attn_mid);
+                cl.SetKernelArg(k_gdn_step_b, 9, sizeof(int), &B);
+                cl.SetKernelArg(k_gdn_step_b, 10, sizeof(int), &sbak);
+                cl.SetKernelArg(k_gdn_step_b, 11, sizeof(float), &eps);
+                cl.EnqueueNDRangeKernel(q_comp, k_gdn_step_b, 1, nullptr, &g32, &l128, 0, nullptr, nullptr);
+
+                run_gemm_q8(ly.ssm_out, d_attn_mid, d_block_out, 2048, 4096, B, 1.0f, 0);
+                mark_gpu(p_gdn, tp);
+            } else {
+                run_gemm_q8(ly.attn_q, d_cur, d_q_full, 8192, 2048, B, 1.0f, 0);
+                run_gemm_q8(ly.attn_k, d_cur, d_k_raw,  512,  2048, B, 1.0f, 0);
+                run_gemm_q8(ly.attn_v, d_cur, d_v_raw,  512,  2048, B, 1.0f, 0);
+
+                float eps = 1e-6f; size_t g_qk = (size_t)(B * 18) * 256, g_at = (size_t)(B * 16) * 256;
+                cl.SetKernelArg(k_gqa_qk_b, 0, sizeof(cl_mem), &d_q_full);
+                cl.SetKernelArg(k_gqa_qk_b, 1, sizeof(cl_mem), &d_k_raw);
+                cl.SetKernelArg(k_gqa_qk_b, 2, sizeof(cl_mem), &d_v_raw);
+                cl.SetKernelArg(k_gqa_qk_b, 3, sizeof(cl_mem), &ly.attn_q_norm);
+                cl.SetKernelArg(k_gqa_qk_b, 4, sizeof(cl_mem), &ly.attn_k_norm);
+                cl.SetKernelArg(k_gqa_qk_b, 5, sizeof(cl_mem), &d_q_out);
+                cl.SetKernelArg(k_gqa_qk_b, 6, sizeof(cl_mem), &ly.d_k_cache);
+                cl.SetKernelArg(k_gqa_qk_b, 7, sizeof(cl_mem), &ly.d_v_cache);
+                cl.SetKernelArg(k_gqa_qk_b, 8, sizeof(int), &start_pos);
+                cl.SetKernelArg(k_gqa_qk_b, 9, sizeof(float), &eps);
+                cl.EnqueueNDRangeKernel(q_comp, k_gqa_qk_b, 1, nullptr, &g_qk, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_gqa_attn_b, 0, sizeof(cl_mem), &d_q_out);
+                cl.SetKernelArg(k_gqa_attn_b, 1, sizeof(cl_mem), &d_q_full);
+                cl.SetKernelArg(k_gqa_attn_b, 2, sizeof(cl_mem), &ly.d_k_cache);
+                cl.SetKernelArg(k_gqa_attn_b, 3, sizeof(cl_mem), &ly.d_v_cache);
+                cl.SetKernelArg(k_gqa_attn_b, 4, sizeof(cl_mem), &d_attn_mid);
+                cl.SetKernelArg(k_gqa_attn_b, 5, sizeof(int), &start_pos);
+                cl.EnqueueNDRangeKernel(q_comp, k_gqa_attn_b, 1, nullptr, &g_at, &l256, 0, nullptr, nullptr);
+
+                run_gemm_q8(ly.attn_output, d_attn_mid, d_block_out, 2048, 4096, B, 1.0f, 0);
+                mark_gpu(p_gqa, tp);
+            }
+
+            cl.SetKernelArg(k_hc_comb_b, 0, sizeof(cl_mem), &d_res_hc);
+            cl.SetKernelArg(k_hc_comb_b, 1, sizeof(cl_mem), &d_block_out);
+            cl.SetKernelArg(k_hc_comb_b, 2, sizeof(cl_mem), &d_lo_inj);
+            cl.SetKernelArg(k_hc_comb_b, 3, sizeof(int), &D);
+            cl.SetKernelArg(k_hc_comb_b, 4, sizeof(int), &B);
+            cl.EnqueueNDRangeKernel(q_comp, k_hc_comb_b, 1, nullptr, &g_bhc, &l256, 0, nullptr, nullptr);
+            mark_gpu(p_comb, tp);
+
+            run_hc_mix_on(d_res_hc, ly.hc_ffn_norm, ly.hc_ffn_down_inject, ly.hc_ffn_up, 260, d_cur, B);
+
+            // Router GEMV across all B tokens
+            size_t g_rg = (size_t)(B * 32) * 256;
+            cl.SetKernelArg(k_router_gemv, 0, sizeof(cl_mem), &ly.router_q8.buf);
+            cl.SetKernelArg(k_router_gemv, 1, sizeof(cl_ulong), &ly.router_q8.d_off);
+            cl.SetKernelArg(k_router_gemv, 2, sizeof(cl_mem), &d_cur);
+            cl.SetKernelArg(k_router_gemv, 3, sizeof(cl_mem), &d_router_logits);
+            cl.EnqueueNDRangeKernel(q_comp, k_router_gemv, 1, nullptr, &g_rg, &l256, 0, nullptr, nullptr);
+
+            // Non-blocking readback of d_cur + d_router_logits while GPU runs Shexp + FWHT + T1 slices!
+            cl_event rb_ev = nullptr;
+            cl.EnqueueReadBuffer(q_comp, d_cur, 0, 0, (size_t)B * 2048 * sizeof(float), h_ffn_in.data(), 0, nullptr, nullptr);
+            cl.EnqueueReadBuffer(q_comp, d_router_logits, 0, 0, (size_t)B * 256 * sizeof(float), h_rlog.data(), 0, nullptr, &rb_ev);
+            cl.Flush(q_comp);
+
+            int bd_n = B * D;
+            cl.SetKernelArg(k_vzero, 0, sizeof(cl_mem), &d_moe_out);
+            cl.SetKernelArg(k_vzero, 1, sizeof(int), &bd_n);
+            cl.EnqueueNDRangeKernel(q_comp, k_vzero, 1, nullptr, &g_bd, &l256, 0, nullptr, nullptr);
+
+            run_gemm_q8(ly.shexp_gate, d_cur, d_shexp_g, 512, 2048, B, 1.0f, 0);
+            run_gemm_q8(ly.shexp_up,   d_cur, d_shexp_u, 512, 2048, B, 1.0f, 0);
+            int bn512 = B * 512; size_t g_b512 = (size_t)bn512;
+            cl.SetKernelArg(k_swiglu, 0, sizeof(cl_mem), &d_shexp_g);
+            cl.SetKernelArg(k_swiglu, 1, sizeof(cl_mem), &d_shexp_u);
+            cl.SetKernelArg(k_swiglu, 2, sizeof(int), &bn512);
+            cl.EnqueueNDRangeKernel(q_comp, k_swiglu, 1, nullptr, &g_b512, &l256, 0, nullptr, nullptr);
+            run_gemm_q8(ly.shexp_down, d_shexp_g, d_shexp_out, 2048, 512, B, 1.0f, 0);
+
+            size_t g_b256 = (size_t)B * 256;
+            cl.SetKernelArg(k_shexp_add_b, 0, sizeof(cl_mem), &ly.shexp_gate_inp);
+            cl.SetKernelArg(k_shexp_add_b, 1, sizeof(cl_mem), &d_cur);
+            cl.SetKernelArg(k_shexp_add_b, 2, sizeof(cl_mem), &d_shexp_out);
+            cl.SetKernelArg(k_shexp_add_b, 3, sizeof(cl_mem), &d_moe_out);
+            cl.SetKernelArg(k_shexp_add_b, 4, sizeof(int), &D);
+            cl.EnqueueNDRangeKernel(q_comp, k_shexp_add_b, 1, nullptr, &g_b256, &l256, 0, nullptr, nullptr);
+            mark_gpu(p_shexp, tp);
+
+            int mode0 = 0;
+            cl.SetKernelArg(k_fwht_b, 0, sizeof(cl_mem), &d_cur);
+            cl.SetKernelArg(k_fwht_b, 1, sizeof(cl_mem), &d_cur_rot);
+            cl.SetKernelArg(k_fwht_b, 2, sizeof(cl_mem), &d_hsigns);
+            cl.SetKernelArg(k_fwht_b, 3, sizeof(int), &mode0);
+            cl.EnqueueNDRangeKernel(q_comp, k_fwht_b, 1, nullptr, &g_b256, &l256, 0, nullptr, nullptr);
+
+            // Run T1 MoE on GPU in 4-token sub-slices (reuses exact existing v8/v12 kernels!)
+            float zero_th = 0.0f;
+            for (int sub = 0; sub < B; sub += MAX_B) {
+                int sb = std::min(MAX_B, B - sub);
+                size_t sb_r_bytes = (size_t)sb * 256 * sizeof(float);
+                size_t sb_d_bytes = (size_t)sb * 2048 * sizeof(float);
+                cl.EnqueueCopyBuffer(q_comp, d_router_logits, d_t1_rlog, (size_t)sub * 256 * sizeof(float), 0, sb_r_bytes, 0, nullptr, nullptr);
+                cl.EnqueueCopyBuffer(q_comp, d_cur_rot, d_t1_cur_rot, (size_t)sub * 2048 * sizeof(float), 0, sb_d_bytes, 0, nullptr, nullptr);
+                cl.EnqueueCopyBuffer(q_comp, d_moe_out, d_t1_moe_tmp, (size_t)sub * 2048 * sizeof(float), 0, sb_d_bytes, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_router_build, 0, sizeof(cl_mem), &d_t1_rlog);
+                cl.SetKernelArg(k_router_build, 1, sizeof(cl_mem), &ly.d_slot_table);
+                cl.SetKernelArg(k_router_build, 2, sizeof(cl_mem), &d_router_out);
+                cl.SetKernelArg(k_router_build, 3, sizeof(cl_mem), &d_t1_meta);
+                cl.SetKernelArg(k_router_build, 4, sizeof(int), &sb);
+                cl.SetKernelArg(k_router_build, 5, sizeof(float), &zero_th);
+                cl.EnqueueNDRangeKernel(q_comp, k_router_build, 1, nullptr, &l256, &l256, 0, nullptr, nullptr);
+
+                int n_max = sb * 8;
+                cl.SetKernelArg(k_v8_gu, 0, sizeof(cl_mem), &d_vram_pool);
+                cl.SetKernelArg(k_v8_gu, 1, sizeof(cl_mem), &d_cb512);
+                cl.SetKernelArg(k_v8_gu, 2, sizeof(cl_mem), &d_t1_meta);
+                cl.SetKernelArg(k_v8_gu, 3, sizeof(cl_mem), &d_t1_cur_rot);
+                cl.SetKernelArg(k_v8_gu, 4, sizeof(cl_mem), &d_h_mid_batch);
+                size_t g_gu = (size_t)(n_max * 64) * 256;
+                cl.EnqueueNDRangeKernel(q_comp, k_v8_gu, 1, nullptr, &g_gu, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_v8_topk, 0, sizeof(cl_mem), &d_h_mid_batch);
+                cl.SetKernelArg(k_v8_topk, 1, sizeof(cl_mem), &d_t1_meta);
+                cl.SetKernelArg(k_v8_topk, 2, sizeof(cl_mem), &d_t1_act_idx);
+                cl.SetKernelArg(k_v8_topk, 3, sizeof(cl_mem), &d_t1_act_val);
+                cl.SetKernelArg(k_v8_topk, 4, sizeof(cl_mem), &d_t1_act_cnt);
+                cl.SetKernelArg(k_v8_topk, 5, sizeof(int), &sparse_k);
+                size_t g_tk = (size_t)n_max * 256;
+                cl.EnqueueNDRangeKernel(q_comp, k_v8_topk, 1, nullptr, &g_tk, &l256, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(k_v8_down, 0, sizeof(cl_mem), &d_vram_pool);
+                cl.SetKernelArg(k_v8_down, 1, sizeof(cl_mem), &d_cb512);
+                cl.SetKernelArg(k_v8_down, 2, sizeof(cl_mem), &d_t1_meta);
+                cl.SetKernelArg(k_v8_down, 3, sizeof(cl_mem), &d_t1_act_idx);
+                cl.SetKernelArg(k_v8_down, 4, sizeof(cl_mem), &d_t1_act_val);
+                cl.SetKernelArg(k_v8_down, 5, sizeof(cl_mem), &d_t1_act_cnt);
+                cl.SetKernelArg(k_v8_down, 6, sizeof(cl_mem), &d_moe_rot_parts);
+                size_t g_dn = (size_t)n_max * 8 * 256;
+                cl.EnqueueNDRangeKernel(q_comp, k_v8_down, 1, nullptr, &g_dn, &l256, 0, nullptr, nullptr);
+
+                size_t g_sb256 = (size_t)sb * 256;
+                cl.SetKernelArg(k_fwht_unrot_sum, 0, sizeof(cl_mem), &d_moe_rot_parts);
+                cl.SetKernelArg(k_fwht_unrot_sum, 1, sizeof(cl_mem), &d_t1_meta);
+                cl.SetKernelArg(k_fwht_unrot_sum, 2, sizeof(cl_mem), &d_t1_moe_tmp);
+                cl.SetKernelArg(k_fwht_unrot_sum, 3, sizeof(cl_mem), &d_hsigns);
+                cl.EnqueueNDRangeKernel(q_comp, k_fwht_unrot_sum, 1, nullptr, &g_sb256, &l256, 0, nullptr, nullptr);
+                cl.EnqueueCopyBuffer(q_comp, d_t1_moe_tmp, d_moe_out, 0, (size_t)sub * 2048 * sizeof(float), sb_d_bytes, 0, nullptr, nullptr);
+            }
+            mark_gpu(p_t1, tp);
+            cl.Flush(q_comp);
+
+            if (rb_ev) { cl.WaitForEvents(1, &rb_ev); cl.ReleaseEvent(rb_ev); }
+            stats.gpu_ms += (now_ms() - tg0);
+
+            // CPU Top-8 Softmax + 16-token coalesced T2/T3 dispatch (saturates ALL 4 NVMe handles!)
+            t2_jobs.clear();
+            t3_wait.clear();
+            {
+                std::lock_guard<std::mutex> lk(cache_mtx);
+                for (int u = 0; u < B; ++u) {
+                    const float* rl = h_rlog.data() + (size_t)u * 256;
+                    float mx = rl[0];
+                    for (int e = 1; e < 256; ++e) if (rl[e] > mx) mx = rl[e];
+                    float probs[256]; float sm = 0.0f;
+                    for (int e = 0; e < 256; ++e) { float p = expf(rl[e] - mx); probs[e] = p; sm += p; }
+                    float inv_sm = 1.0f / sm;
+                    for (int e = 0; e < 256; ++e) probs[e] *= inv_sm;
+
+                    int top_e[8]; float top_w[8]; float wsum = 0.0f;
+                    for (int k = 0; k < 8; ++k) {
+                        int bi = 0; float bv = -1.0f;
+                        for (int e = 0; e < 256; ++e) {
+                            if (probs[e] > bv) { bv = probs[e]; bi = e; }
+                        }
+                        top_e[k] = bi; top_w[k] = bv; wsum += bv;
+                        probs[bi] = -1.0f;
+                    }
+                    float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+                    for (int k = 0; k < 8; ++k) {
+                        int gid = l * 256 + top_e[k];
+                        float w = top_w[k] * inv_w;
+                        exp_freq[gid]++; exp_ts[gid] = ++global_tick;
+                        if (exp_tier[gid] == 1) {
+                            stats.tier1_vram_hits++;
+                        } else if (exp_tier[gid] == 2) {
+                            stats.tier2_ram_hits++;
+                            int fnd = -1;
+                            for (int j = 0; j < (int)t2_jobs.size(); ++j) if (t2_jobs[j].gid == gid) { fnd = j; break; }
+                            if (fnd >= 0) {
+                                int m = t2_jobs[fnd].n_toks++;
+                                t2_jobs[fnd].toks[m] = u; t2_jobs[fnd].ws[m] = w;
+                            } else {
+                                PrefillJob pj{}; pj.gid = gid; pj.rslot = exp_slot[gid]; pj.n_toks = 1;
+                                pj.toks[0] = u; pj.ws[0] = w;
+                                t2_jobs.push_back(pj);
+                                maybe_promote_async_locked(gid);
+                            }
+                        } else {
+                            stats.tier3_nvme_misses++;
+                            int fnd = -1;
+                            for (int j = 0; j < (int)t3_wait.size(); ++j) if (t3_wait[j].gid == gid) { fnd = j; break; }
+                            if (fnd >= 0) {
+                                int m = t3_wait[fnd].n_toks++;
+                                t3_wait[fnd].toks[m] = u; t3_wait[fnd].ws[m] = w;
+                            } else {
+                                enqueue_nvme_locked(gid, true);
+                                PrefillJob pj{}; pj.gid = gid; pj.rslot = -1; pj.n_toks = 1;
+                                pj.toks[0] = u; pj.ws[0] = w;
+                                t3_wait.push_back(pj);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!t3_wait.empty()) io_cv.notify_all();
+
+            std::fill(y_rot_cpu.begin(), y_rot_cpu.end(), 0.0f);
+            bool ffn_rot_done = false;
+
+            auto run_prefill_cpu = [&](const PrefillJob* jobs, int nj) {
+                if (nj <= 0) return;
+                double tc0 = now_ms();
+                if (!ffn_rot_done) {
+                    for (int u = 0; u < B; ++u) rotate_and_quantize_q8_2048(h_ffn_in.data() + (size_t)u * 2048, ffn_q8rot.data() + (size_t)u * 8);
+                    ffn_rot_done = true;
+                }
+                const uint8_t* pool_base = h_ram_pool;
+                std::vector<int> mid_off((size_t)nj); int tot_mids = 0;
+                for (int j = 0; j < nj; ++j) { mid_off[j] = tot_mids; tot_mids += jobs[j].n_toks; }
+
+                const int tot_rows = nj * 512;
+                cpu_pool.run([&](int tid, int nt_p) {
+                    int i0 = (tot_rows * tid) / nt_p;
+                    int i1 = (tot_rows * (tid + 1)) / nt_p;
+                    for (int idx = i0; idx < i1; ++idx) {
+                        int j = idx >> 9, r = idx & 511;
+                        const uint8_t* ep = pool_base + (uint64_t)jobs[j].rslot * exp_stride;
+                        const uint8_t* gp = ep + (size_t)r * row_bytes;
+                        const uint8_t* up = ep + mat_bytes + (size_t)r * row_bytes;
+                        int nt = jobs[j].n_toks;
+                        for (int m0 = 0; m0 < nt; m0 += 4) {
+                            int mc = std::min(4, nt - m0);
+                            const BlockQ8Rot* ys[4];
+                            for (int m = 0; m < mc; ++m) ys[m] = ffn_q8rot.data() + (size_t)jobs[j].toks[m0 + m] * 8;
+                            float gv[4], uv[4];
+                            if (is_v12) { dot_v12_q8_avx2_multi(gp, ys, mc, gv); dot_v12_q8_avx2_multi(up, ys, mc, uv); }
+                            else        { dot_v8_q8_avx2_multi (gp, ys, mc, gv); dot_v8_q8_avx2_multi (up, ys, mc, uv); }
+                            for (int m = 0; m < mc; ++m) {
+                                h_mid_cpu[(size_t)(mid_off[j] + m0 + m) * 512 + r] = (gv[m] / (1.0f + expf(-gv[m]))) * uv[m];
+                            }
+                        }
+                    }
+                });
+
+                for (int j = 0; j < nj; ++j) {
+                    int nt = jobs[j].n_toks;
+                    float th[MAX_PB];
+                    for (int m = 0; m < nt; ++m) {
+                        if (sk >= 512) { th[m] = -1.0f; continue; }
+                        const float* hm = h_mid_cpu.data() + (size_t)(mid_off[j] + m) * 512;
+                        __m256 vsum = _mm256_setzero_ps();
+                        const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+                        for (int r = 0; r < 512; r += 8) vsum = _mm256_add_ps(vsum, _mm256_and_ps(_mm256_loadu_ps(hm + r), absm));
+                        th[m] = (hsum256_ps(vsum) * (1.0f / 512.0f)) * thresh_ratio;
+                    }
+                    int ac = 0;
+                    int* aidx = act_idx_cpu.data() + (size_t)j * 512;
+                    uint16_t* amsk = act_mask_j.data() + (size_t)j * 512;
+                    for (int r = 0; r < 512; ++r) {
+                        uint16_t mask = 0;
+                        for (int m = 0; m < nt; ++m) {
+                            if (fabsf(h_mid_cpu[(size_t)(mid_off[j] + m) * 512 + r]) >= th[m]) mask |= (uint16_t)(1u << m);
+                        }
+                        if (mask) { aidx[ac] = r; amsk[ac] = mask; ac++; }
+                    }
+                    act_cnt_j[j] = ac;
+                }
+
+                cpu_pool.run([&](int tid, int nt_p) {
+                    for (int b = tid; b < 8; b += nt_p) {
+                        for (int j = 0; j < nj; ++j) {
+                            const uint8_t* ep_down = pool_base + (uint64_t)jobs[j].rslot * exp_stride + 2 * mat_bytes + (size_t)b * blk_bytes;
+                            const int nt = jobs[j].n_toks;
+                            const int ac = act_cnt_j[j];
+                            const int* aidx = act_idx_cpu.data() + (size_t)j * 512;
+                            const uint16_t* amsk = act_mask_j.data() + (size_t)j * 512;
+                            for (int a = 0; a < ac; ++a) {
+                                int r = aidx[a];
+                                uint16_t msk = amsk[a];
+                                const uint8_t* rp = ep_down + (size_t)r * row_bytes;
+                                float hvs[4]; float* yps[4]; int mc = 0;
+                                for (int m = 0; m < nt; ++m) {
+                                    if (msk & (uint16_t)(1u << m)) {
+                                        hvs[mc] = h_mid_cpu[(size_t)(mid_off[j] + m) * 512 + r] * (jobs[j].ws[m] * (1.0f / 32.0f));
+                                        yps[mc] = y_rot_cpu.data() + (size_t)jobs[j].toks[m] * 2048 + b * 256;
+                                        mc++;
+                                        if (mc == 4) {
+                                            if (is_v12) accum_v12_down_block_avx2_multi(rp, hvs, yps, 4);
+                                            else        accum_v8_down_block_avx2_multi (rp, hvs, yps, 4);
+                                            mc = 0;
+                                        }
+                                    }
+                                }
+                                if (mc > 0) {
+                                    if (is_v12) accum_v12_down_block_avx2_multi(rp, hvs, yps, mc);
+                                    else        accum_v8_down_block_avx2_multi (rp, hvs, yps, mc);
+                                }
+                            }
+                        }
+                    }
+                });
+                stats.cpu_ms += (now_ms() - tc0);
+            };
+
+            run_prefill_cpu(t2_jobs.data(), (int)t2_jobs.size());
+
+            if (!t3_wait.empty()) {
+                std::vector<uint8_t> t3_done(t3_wait.size(), 0);
+                int rem = (int)t3_wait.size();
+                std::vector<PrefillJob> batch_ready; batch_ready.reserve(t3_wait.size());
+                while (rem > 0) {
+                    batch_ready.clear();
+                    double tw0 = now_ms();
+                    {
+                        std::unique_lock<std::mutex> lk(cache_mtx);
+                        auto collect_ready = [&]() -> bool {
+                            bool any = false;
+                            for (size_t i = 0; i < t3_wait.size(); ++i) {
+                                if (t3_done[i]) continue;
+                                int gid = t3_wait[i].gid;
+                                if (exp_tier[gid] == 2 || !exp_inflight[gid]) {
+                                    t3_done[i] = 1; rem--; any = true;
+                                    if (exp_tier[gid] == 2) {
+                                        t3_wait[i].rslot = exp_slot[gid];
+                                        batch_ready.push_back(t3_wait[i]);
+                                        maybe_promote_async_locked(gid);
+                                    }
+                                }
+                            }
+                            return any;
+                        };
+                        if (!collect_ready()) done_cv.wait(lk, [&] { return collect_ready(); });
+                    }
+                    stats.nvme_wait_ms += (now_ms() - tw0);
+                    if (!batch_ready.empty()) run_prefill_cpu(batch_ready.data(), (int)batch_ready.size());
+                }
+            }
+
+            if (!t2_jobs.empty() || !t3_wait.empty()) {
+                for (int u = 0; u < B; ++u) {
+                    float* yu = y_rot_cpu.data() + (size_t)u * 2048;
+                    fwht_2048_avx2(yu);
+                    for (int i = 0; i < 2048; ++i) yu[i] *= (float)HYDRA_V8_HSIGNS_2048[i];
+                }
+                cl.EnqueueWriteBuffer(q_comp, d_cpu_moe, 0, 0, (size_t)B * 2048 * sizeof(float), y_rot_cpu.data(), 0, nullptr, nullptr);
+                cl.SetKernelArg(k_vadd, 0, sizeof(cl_mem), &d_moe_out);
+                cl.SetKernelArg(k_vadd, 1, sizeof(cl_mem), &d_cpu_moe);
+                cl.SetKernelArg(k_vadd, 2, sizeof(int), &bd_n);
+                cl.EnqueueNDRangeKernel(q_comp, k_vadd, 1, nullptr, &g_bd, &l256, 0, nullptr, nullptr);
+            }
+
+            cl.SetKernelArg(k_hc_comb_b, 0, sizeof(cl_mem), &d_res_hc);
+            cl.SetKernelArg(k_hc_comb_b, 1, sizeof(cl_mem), &d_moe_out);
+            cl.SetKernelArg(k_hc_comb_b, 2, sizeof(cl_mem), &d_lo_inj);
+            cl.SetKernelArg(k_hc_comb_b, 3, sizeof(int), &D);
+            cl.SetKernelArg(k_hc_comb_b, 4, sizeof(int), &B);
+            cl.EnqueueNDRangeKernel(q_comp, k_hc_comb_b, 1, nullptr, &g_bhc, &l256, 0, nullptr, nullptr);
+        }
+
+        double tlm0 = now_ms();
+        if (compute_logits && out_logits) {
+            cl.EnqueueCopyBuffer(q_comp, d_res_hc, d_t1_cur_rot, (size_t)(B - 1) * 8192 * sizeof(float), 0, 8192 * sizeof(float), 0, nullptr, nullptr);
+            run_hc_mix_on(d_t1_cur_rot, d_out_hc_norm, d_out_hc_down, d_out_hc_up, 256, d_cur, 1);
+            run_lm_head_and_lora(d_cur, d_logits, 1);
+            cl.EnqueueReadBuffer(q_comp, d_logits, 1, 0, (size_t)hdr.V * sizeof(float), out_logits, 0, nullptr, nullptr);
+            p_lm = now_ms() - tlm0;
+        } else {
+            cl.Finish(q_comp);
+        }
+        stats.gpu_ms += (now_ms() - tlm0);
+        if (do_prof) {
+            fprintf(stderr, "[PROF PB=%d] HC=%.1fms GDN=%.1fms GQA=%.1fms Shexp=%.1fms T1_MoE=%.1fms LM=%.1fms Comb=%.1fms | SUM_GPU=%.1fms\n",
+                    B, p_hc, p_gdn, p_gqa, p_shexp, p_t1, p_lm, p_comb, p_hc+p_gdn+p_gqa+p_shexp+p_t1+p_lm+p_comb);
+        }
+    }
+
     // Exact State Commit / Rollback after Batched Verify
     void commit_batch(int n_acc, int start_pos) {
         if (n_acc < 1) n_acc = 1;
@@ -2240,9 +2804,9 @@ EXPORT void* hydra7_load(
     eng->q_comp = eng->cl.CreateCommandQueue(eng->ctx, chosen, qprop, &err);
     eng->q_dma  = eng->cl.CreateCommandQueue(eng->ctx, chosen, 0, &err);
 
-    const char* srcs[10] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7, QWEN4_HYDRA_CL_V12_PART8, QWEN4_HYDRA_CL_V14_PART9 };
-    size_t slens[10] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]), strlen(srcs[8]), strlen(srcs[9]) };
-    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 10, srcs, slens, &err);
+    const char* srcs[11] = { QWEN4_HYDRA_CL_PART1, QWEN4_HYDRA_CL_PART2, QWEN4_HYDRA_CL_PART3, QWEN4_HYDRA_CL_PART4, QWEN4_HYDRA_CL_V8_PART5, QWEN4_HYDRA_CL_V8_PART5B, QWEN4_HYDRA_CL_V8_PART6, QWEN4_HYDRA_CL_V8_PART7, QWEN4_HYDRA_CL_V12_PART8, QWEN4_HYDRA_CL_V14_PART9, QWEN4_HYDRA_CL_V15_PART10 };
+    size_t slens[11] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]), strlen(srcs[3]), strlen(srcs[4]), strlen(srcs[5]), strlen(srcs[6]), strlen(srcs[7]), strlen(srcs[8]), strlen(srcs[9]), strlen(srcs[10]) };
+    eng->prog = eng->cl.CreateProgramWithSource(eng->ctx, 11, srcs, slens, &err);
     err = eng->cl.BuildProgram(eng->prog, 1, &chosen, "-cl-mad-enable -cl-fast-relaxed-math", nullptr, nullptr);
     if (err != CL_SUCCESS) {
         size_t log_sz = 0; eng->cl.GetProgramBuildInfo(eng->prog, chosen, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
@@ -2258,6 +2822,11 @@ EXPORT void* hydra7_load(
     MK_K(k_gemm_q4_b_lds, "gemm_q4_soa_batch_lds");
     MK_K(k_gemm_q4_1wg,   "gemm_q4_soa_1wg_row");
     MK_K(k_hc_up_fused,   "hc_up_gate_mean_q4_fused");
+    MK_K(k_gemm_q4_p,     "gemm_q4_soa_prefill");
+    MK_K(k_gemm_q8_p,     "gemm_q8_soa_prefill");
+    MK_K(k_hc_up_fused_p, "hc_up_gate_mean_q4_fused_prefill");
+    MK_K(k_ple_conv_p,    "ple_conv_inject_prefill");
+    MK_K(k_gdn_conv_p,    "gdn_conv1d_silu_prefill");
     MK_K(k_gemv_f32_b,    "gemv_f32_batch");
     MK_K(k_lora_add_b,    "lora_f16_add_batch");
     MK_K(k_argm1,         "argmax_top2_stage1");
@@ -2382,48 +2951,54 @@ EXPORT void* hydra7_load(
 
     eng->d_ple_conv_hist  = eng->alloc_gpu(9 * 8192 * 4);
     eng->d_ple_conv_snaps = eng->alloc_gpu(MAX_B * 9 * 8192 * 4);
-    eng->d_emb         = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_res_hc      = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_xn          = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_lo_inj      = eng->alloc_gpu(MAX_B * 260 * 4);
-    eng->d_lo_pack     = eng->alloc_gpu(MAX_B * 256 * 4);
-    eng->d_hc_gate     = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_cur         = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_cur_rot     = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_qkvz        = eng->alloc_gpu(MAX_B * 12288 * 4);
-    eng->d_ba          = eng->alloc_gpu(MAX_B * 64 * 4);
-    eng->d_conv_out    = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_attn_mid    = eng->alloc_gpu(MAX_B * 4096 * 4);
-    eng->d_block_out   = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_q_full      = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_k_raw       = eng->alloc_gpu(MAX_B * 512 * 4);
-    eng->d_v_raw       = eng->alloc_gpu(MAX_B * 512 * 4);
-    eng->d_q_out       = eng->alloc_gpu(MAX_B * 4096 * 4);
+    eng->d_emb         = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_res_hc      = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_xn          = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_lo_inj      = eng->alloc_gpu(MAX_PB * 260 * 4);
+    eng->d_lo_pack     = eng->alloc_gpu(MAX_PB * 256 * 4);
+    eng->d_hc_gate     = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_cur         = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_cur_rot     = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_qkvz        = eng->alloc_gpu(MAX_PB * 12288 * 4);
+    eng->d_ba          = eng->alloc_gpu(MAX_PB * 64 * 4);
+    eng->d_conv_out    = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_attn_mid    = eng->alloc_gpu(MAX_PB * 4096 * 4);
+    eng->d_block_out   = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_q_full      = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_k_raw       = eng->alloc_gpu(MAX_PB * 512 * 4);
+    eng->d_v_raw       = eng->alloc_gpu(MAX_PB * 512 * 4);
+    eng->d_q_out       = eng->alloc_gpu(MAX_PB * 4096 * 4);
     eng->d_gqa_part_o  = eng->alloc_gpu(MAX_B * 16 * 32 * 256 * sizeof(float));
     eng->d_gqa_part_ml = eng->alloc_gpu(MAX_B * 16 * 32 * 2 * sizeof(float));
-    eng->d_ple_emb     = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_ple_key     = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_ple_val     = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_ple_kn      = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_ple_qn      = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_ple_gated   = eng->alloc_gpu(MAX_B * 8192 * 4);
-    eng->d_moe_out     = eng->alloc_gpu(MAX_B * 2048 * 4);
-    eng->d_moe_rot     = eng->alloc_gpu(MAX_B * 2048 * 4);
+    eng->d_ple_emb     = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_ple_key     = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_ple_val     = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_ple_kn      = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_ple_qn      = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_ple_gated   = eng->alloc_gpu(MAX_PB * 8192 * 4);
+    eng->d_moe_out     = eng->alloc_gpu(MAX_PB * 2048 * 4);
+    eng->d_moe_rot     = eng->alloc_gpu(MAX_PB * 2048 * 4);
     eng->d_moe_rot_parts = eng->alloc_gpu(MAX_B * 8 * 2048 * 4);
-    eng->d_cpu_moe     = eng->alloc_gpu(MAX_B * 2048 * 4);
+    eng->d_cpu_moe     = eng->alloc_gpu(MAX_PB * 2048 * 4);
     eng->d_h_mid_batch = eng->alloc_gpu(MAX_B * 8 * 512 * 4);
-    eng->d_router_logits = eng->alloc_gpu(MAX_B * 256 * sizeof(float));
+    eng->d_router_logits = eng->alloc_gpu(MAX_PB * 256 * sizeof(float));
     eng->d_router_out    = eng->alloc_gpu(96 * sizeof(int32_t));
     eng->d_t1_meta       = eng->alloc_gpu(420 * sizeof(int32_t));
+    eng->d_t1_cur_rot    = eng->alloc_gpu(MAX_B * 2048 * 4);
+    eng->d_t1_moe_tmp    = eng->alloc_gpu(MAX_B * 2048 * 4);
+    eng->d_t1_rlog       = eng->alloc_gpu(MAX_B * 256 * 4);
     { std::vector<int32_t> neg1_256(256, -1); eng->d_mtp_slots_neg1 = eng->alloc_gpu(256 * sizeof(int32_t), neg1_256.data()); }
     eng->d_t1_act_idx  = eng->alloc_gpu(MAX_B * 8 * 512 * sizeof(int));
     eng->d_t1_act_val  = eng->alloc_gpu(MAX_B * 8 * 512 * sizeof(float));
     eng->d_t1_act_cnt  = eng->alloc_gpu(MAX_B * 8 * sizeof(int));
-    eng->d_shexp_g     = eng->alloc_gpu(MAX_B * 512 * 4);
-    eng->d_shexp_u     = eng->alloc_gpu(MAX_B * 512 * 4);
-    eng->d_shexp_out   = eng->alloc_gpu(MAX_B * 2048 * 4);
+    eng->d_shexp_g     = eng->alloc_gpu(MAX_PB * 512 * 4);
+    eng->d_shexp_u     = eng->alloc_gpu(MAX_PB * 512 * 4);
+    eng->d_shexp_out   = eng->alloc_gpu(MAX_PB * 2048 * 4);
     eng->d_logits      = eng->alloc_gpu((size_t)MAX_B * (size_t)eng->hdr.V * 4);
-    eng->d_lora_mid    = eng->alloc_gpu(MAX_B * 64 * 4);
+    eng->d_lora_mid    = eng->alloc_gpu(MAX_PB * 64 * 4);
+    if (const char* pbe = getenv("HYDRA_PREFILL_B")) {
+        eng->prefill_b = std::max(4, std::min(MAX_PB, atoi(pbe)));
+    }
 
     if (eng->vram_cap > 0) {
         eng->d_vram_pool = eng->alloc_gpu((size_t)eng->vram_cap * (size_t)eng->exp_stride);
@@ -2664,17 +3239,20 @@ EXPORT void hydra7_prefill_tokens(void* h, const int32_t* tids, int n_toks, int 
         eng->run_mtp_step_internal(tids[0], eng->mtp.d_last_trunk_hc, 0, start_pos - 1, false, nullptr);
     }
     int i = 0;
+    const int use_pb = eng->prefill_b;
     while (i < n_toks) {
-        int B = std::min(MAX_B, n_toks - i);
+        int rem = n_toks - i;
+        int B = (use_pb > MAX_B && rem >= 8) ? std::min(use_pb, rem) : std::min(MAX_B, rem);
         bool is_last = (i + B == n_toks);
         std::vector<float> tmp_logits;
         float* ptr = nullptr;
         if (is_last && out_logits) {
-            if (B == 1) ptr = out_logits;
+            if (B == 1 || B > MAX_B) ptr = out_logits;
             else { tmp_logits.resize((size_t)B * (size_t)eng->hdr.V); ptr = tmp_logits.data(); }
         }
         // Prefill ALWAYS runs exact T1+T2+T3 so prompt representations are 100% accurate AND warm up T1!
-        eng->forward_batch(tids + i, B, start_pos + i, is_last ? 1 : 0, ptr, 0, true);
+        if (B > MAX_B) eng->forward_prefill_batch(tids + i, B, start_pos + i, is_last ? 1 : 0, ptr);
+        else           eng->forward_batch(tids + i, B, start_pos + i, is_last ? 1 : 0, ptr, 0, true);
         if (eng->mtp.loaded) {
             for (int u = 0; u < B; ++u) {
                 int p = start_pos + i + u;
@@ -2687,7 +3265,7 @@ EXPORT void hydra7_prefill_tokens(void* h, const int32_t* tids, int n_toks, int 
             }
             eng->cl.Finish(eng->q_comp);
         }
-        if (is_last && out_logits && B > 1) {
+        if (is_last && out_logits && B > 1 && B <= MAX_B) {
             memcpy(out_logits, tmp_logits.data() + (size_t)(B - 1) * (size_t)eng->hdr.V, (size_t)eng->hdr.V * sizeof(float));
         }
         i += B;

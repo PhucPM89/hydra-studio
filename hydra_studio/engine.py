@@ -177,7 +177,7 @@ class HydraAgentEngine:
         self.h = None
         self.has_mtp = False
         self.engine_profile = "v11"
-        self.engine_version = "v14"
+        self.engine_version = "v15"
         self.logits_batch = np.empty((4, VOCAB_SIZE), dtype=np.float32)
         self.p_l0 = self.logits_batch[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.p_lb = self.logits_batch.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
