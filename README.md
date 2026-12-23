@@ -6,17 +6,18 @@
 
 ## Highlights
 
-### 1. HYDRA v11.4 Inference Engine (`kernels/`)
+### 1. HYDRA v13 Inference Engine (`kernels/`)
 - **Zero-SDK Direct OpenCL RDNA1 Wave32**: loads `OpenCL.dll` directly via `LoadLibraryA`, isolates the discrete GPU (`CL_DEVICE_HOST_UNIFIED_MEMORY == 0`) so integrated Vega 8 stays at `0%`.
 - **3-Tier Exclusive Memory Pool**:
-  - **T1 (RX 5500M 4 GB GDDR6 — hard-capped at `~3.09 GiB`)**: Q4_0 Core + Q4_0 LM-Head + 1,860–1,960 hot VQ512 experts + FP16 GQA KV-Cache (**8,192 context**).
+  - **T1 (RX 5500M 4 GB GDDR6 — hard-capped at `~3.10 GiB`)**: Q4_0 Core + Q4_0 LM-Head + 1,730 hot VQ512 experts + **Q8-Key / Q4-Value Quantized GQA KV-Cache (`32,768` context — `4×` larger than FP16 8K inside the exact same 3.10 GiB VRAM!)**.
   - **T2 (DDR4 RAM — auto-sized below Windows trim threshold)**: warm expert pool with lock-free 8-core Zen 3 AVX2 + F16C kernels.
   - **T3 (NVMe SSD)**: `4x` independent `FILE_FLAG_NO_BUFFERING` handles bypassing Windows Page Cache.
-- **Sign8 + VQ512 (2.18 bpw) + 50% Dynamic Sparse `W_down`**: compresses 10,240 experts from `19.08 GiB` down to `8.20 GiB` (`w_cos = 0.9595`).
+- **Sign8 + VQ512 (2.19 bpw) + 50% Dynamic Sparse `W_down`**: compresses 10,240 experts from `19.08 GiB` down to `8.20 GiB` (`w_cos = 0.9595`), with optional **HYDRA v12 (`3.25 bpw` + 1-bit Residual Sign, `w_cos = 0.9866`)** and **`HYDRA_CORE_Q8=1`** high-precision toggles in the same DLL.
+- **1-Barrier Double-Buffered Wave32 Flash-GQA (`gqa_attn_sigmoid_gate_batch_q84`)**: `2.46×` smaller KV footprint (`544 B/tok` Q8 K + `288 B/tok` Q4 V), **`0%` PPL loss** (`16.33` vs FP16 `16.42`), and **`13.3%` faster** than FP16 GQA.
 - **Zero-Bubble GPU-Dispatched `T1_MoE`**: 32-WG/tok GPU Q8 router (`0.34 ms`) + GPU-side `router_top8_build_t1_meta` + 32 KB-safe tiled LDS `gemm_q4_soa_batch_lds`.
 - **Tier-Aware Routing (`th = 0.0` default, optional `th = 0.11`)**: exact Top-8 routing by default for lowest perplexity, with optional tail-expert pruning for maximum decode throughput.
-- **`.hcart` Neural State Cartridges (`hydra_studio/cartridge.py`, `hydra_cartridge.py`)**: bake an entire codebase ONCE into a single portable `HCART001` file (`30 DeltaNet + 10 FP16-GQA KV`), cold-load from NVMe in **`~78 ms`** and mount into RX 5500M in **`~52 ms`** (`4,490×` faster than re-prefilling `5.7K` tokens, **0% RAG**, exact verbatim code recall).
-- **SSD & RAM Prefix State Snapshots (`HYDSNAP2`)**: persists pre-prefilled system+tools KV/DeltaNet state to NVMe (`~24.7s` cold boot vs `45.7s`), restores in `~12 ms` per new thread (`TTFT 0.33–0.65s`).
+- **`.hcart` v2 Neural State Cartridges (`HYDSNAP3`, `hydra_studio/cartridge.py`, `hydra_cartridge.py`)**: bake an entire codebase (up to **`24,000` tokens**) ONCE into a single portable `HCART001` file (`30 DeltaNet + 10 Q8K/Q4V GQA`), cold-load `13,934 tokens` (`184.9 MiB`) from NVMe in **`154.7 ms`** and mount into RX 5500M in **`64.5 ms`** (**0% RAG**, exact verbatim 20/20 symbol recall across 13.9K tokens).
+- **SSD & RAM Prefix State Snapshots (`HYDSNAP3`)**: persists pre-prefilled system+tools KV/DeltaNet state to NVMe (`~22s` cold boot vs `45.7s`), restores in `~12 ms` per new thread (`TTFT 0.33–0.65s`).
 - **Hybrid Suffix-Ngram + MTP (`blk.40`) Speculative Decoding**: `100%` bit-exact verification batching (`16.56–24.34 tok/s` idle RX 5500M; `~12.4–13.2 tok/s` even while gaming).
 - **Lossless fallback preserved**: `kernels/qwen4_moe_hydra.cpp` (`AD-Q4_K_M`, `--mode v7`).
 
@@ -40,15 +41,18 @@ All results below are reproducible via `exp23_hcart_gate.py`, `exp24_vq2_math_ga
 
 **Sparsity Ablation (`th=0.0`)**: On BOTH `v11.4` (`k=512: 16.37` vs **`k=256: 15.85`**) and `v12` (`k=512: 14.96` vs **`k=256: 14.57`**), 50% dynamic output-rotated `W_down` sparsity is a **verified free `1.69×` speedup with zero PPL penalty**.
 
-### 2. `.hcart` Neural State Cartridges — Zero-RAG Codebase Memory (`exp23_hcart_gate.py`)
+### 2. `.hcart` v2 Neural State Cartridges & 32K Q8K/Q4V KV (`exp23_hcart_gate.py`, `exp27_q84_32k_and_coreq8_gate.py`)
 
-| Metric (Real `hydra_studio/` Backend, `5,704 tokens`, 0% RAG) | Measured Value |
-|---|---|
-| One-time Bake (`5,704 tokens` on RX 5500M) | `232.7s` (`24.5 tok/s`) |
-| Portable `.hcart` Size (`30 DeltaNet + 10 FP16-GQA KV`) | **`185.69 MiB`** (`62.81 MiB` fixed DeltaNet + `122.55 MiB` GQA KV) |
-| Cold Load from NVMe SSD → RAM | **`77.6 ms`** (`~2.4 GB/s`) |
-| Mount RAM → RX 5500M VRAM | **`51.8 ms`** (**`4,490×` faster** than re-prefill!) |
-| Verbatim Code Recall (Full `.hcart` vs 94% GQA-Evicted) | Full `.hcart`: exact Python lines & SQL schema · DeltaNet-only: loses exact identifiers (proves 10 GQA layers act as the verbatim symbol index while 30 DeltaNet layers hold fixed `62.8 MiB` semantic state) |
+| Configuration / Metric | v1 (FP16 KV · 8K ctx) | **v2 / HYDRA v13 (Q8-K / Q4-V KV · 32K ctx)** |
+|---|---|---|
+| Max Context inside `3.10 GiB` VRAM (RX 5500M 4 GB) | `8,192` tokens | **`32,768` tokens (`4×`!)** |
+| Held-out 235-tok PPL (`VQ512`, `th=0.0`) | `16.4156` (`58.8s`) | **`16.3254`** (`51.9s` — **0% loss, `13.3%` faster!**) |
+| Core Precision Ablation (`HYDRA_CORE_Q8=1`) | — | **`15.6930`** (`-0.63` PPL in `3.04 GiB` VRAM) |
+| Real Codebase `.hcart` Tested (`0% RAG`) | `5,704` tok (`4` files) | **`13,934` tok (`7` files — `2.44×` larger!)** |
+| Portable `.hcart` File Size on NVMe SSD | `185.69 MiB` | **`184.91 MiB`** (smaller despite `2.44×` more tokens!) |
+| Cold NVMe SSD Load → RAM | `77.6 ms` | **`154.7 ms`** |
+| Mount RAM → RX 5500M VRAM | `51.8 ms` | **`64.5 ms`** (**`23,760×` faster** than re-prefill!) |
+| Exact Verbatim Recall (`0% RAG`) | Exact Python lines & SQL schema | **20/20 `SKIP_DIRS` verbatim from 13.5K tokens back** + 0% hallucination on unmounted files |
 
 ```powershell
 # CLI: Bake any codebase once -> portable .hcart -> mount in ~52 ms & query with 0% RAG

@@ -25,14 +25,14 @@ from hydra_studio.cartridge import (
 )
 
 
-def _boot_engine(max_ctx: int = 8192):
+def _boot_engine(max_ctx: int = 32768):
     manifest = json.loads((HYDRA_DIR / "manifest.json").read_text(encoding="utf-8"))
     tok = Tokenizer.from_file(str(Path(manifest["tokenizer_dir"]) / "tokenizer.json"))
     lib = load_hydra_dll("v8")
     avail_gb = psutil.virtual_memory().available / (1024 ** 3)
     exp_p = manifest["experts_v8_bin"]
-    vram_a = 1860
-    ram_a = int(max(1.0, min(4.0, avail_gb - 1.8)) * (1024 ** 3) / 860160)
+    vram_a = 1730 if max_ctx >= 16384 else 1860
+    ram_a = int(max(1.0, min(4.2, avail_gb - 1.8)) * (1024 ** 3) / 860160)
     t0 = time.perf_counter()
     h = lib.hydra7_load(
         manifest["core_bin"].encode(),
@@ -53,8 +53,8 @@ def _boot_engine(max_ctx: int = 8192):
     if hot.exists():
         lib.hydra7_prewarm_hot_cache(h, str(hot).encode())
     lib.hydra8_set_sparse_k(h, 256)
-    lib.hydra8_set_tail_thresh(h, 0.11)
-    print(f"[HYDRA] Ready in {time.perf_counter()-t0:.1f}s (8192 FP16-KV ctx)", flush=True)
+    lib.hydra8_set_tail_thresh(h, 0.0)
+    print(f"[HYDRA v13] Ready in {time.perf_counter()-t0:.1f}s ({max_ctx} Q8K/Q4V ctx)", flush=True)
     return lib, h, tok
 
 
@@ -132,7 +132,7 @@ def cmd_ask(hcart: Path, question: str, max_new: int = 240) -> None:
         cur_pos = len(base_ids) + len(q_ids)
 
         t_d = time.perf_counter()
-        while len(gen) < max_new and cur_tok not in EOS_IDS and cur_pos < 8180:
+        while len(gen) < max_new and cur_tok not in EOS_IDS and cur_pos < 32740:
             k_lim = min(3, max_new - len(gen))
             drafts = suffix_ngram_draft(hist, max_k=k_lim, min_gram=3)
             if not drafts:
@@ -181,7 +181,7 @@ def main() -> None:
     p_bake.add_argument("folder", type=Path)
     p_bake.add_argument("-o", "--out", type=Path, default=None)
     p_bake.add_argument("--name", type=str, default=None)
-    p_bake.add_argument("--max-tokens", type=int, default=5800)
+    p_bake.add_argument("--max-tokens", type=int, default=24000)
 
     p_info = sub.add_parser("info", help="Inspect an .hcart cartridge header (<1 ms)")
     p_info.add_argument("hcart", type=Path)

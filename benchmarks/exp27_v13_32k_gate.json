@@ -1,0 +1,127 @@
+{
+  "core_and_kv_ablation": [
+    {
+      "label": "VQ512 + Core Q4 + FP16 KV (8K)",
+      "max_ctx": 8192,
+      "vram_gib": 2.99,
+      "ppl": 16.4156,
+      "ppl_s": 58.8
+    },
+    {
+      "label": "VQ512 + Core Q4 + Q8K/Q4V KV (32K!)",
+      "max_ctx": 32768,
+      "vram_gib": 3.1,
+      "ppl": 16.3254,
+      "ppl_s": 51.9
+    },
+    {
+      "label": "VQ512 + Core Q8 + Q8K/Q4V KV (8K)",
+      "max_ctx": 8192,
+      "vram_gib": 3.04,
+      "ppl": 15.693,
+      "ppl_s": 54.0
+    }
+  ],
+  "vram_32k_gib": 3.1,
+  "hcart_v2_bake": {
+    "id": "hydra_studio_14k_v2",
+    "filename": "hydra_studio_14k_v2.hcart",
+    "path": "D:\\sram-plastic\\benchmarks\\hydra_studio_14k_v2.hcart",
+    "name": "hydra_studio_full",
+    "source_root": "D:\\sram-plastic\\hydra_studio",
+    "n_tokens": 13934,
+    "n_files": 7,
+    "files": [
+      {
+        "path": "__init__.py",
+        "bytes": 73,
+        "tokens": 46,
+        "truncated": false
+      },
+      {
+        "path": "cartridge.py",
+        "bytes": 12087,
+        "tokens": 3504,
+        "truncated": false
+      },
+      {
+        "path": "chrome_controller.py",
+        "bytes": 22919,
+        "tokens": 5805,
+        "truncated": false
+      },
+      {
+        "path": "cloud_bridge.py",
+        "bytes": 11018,
+        "tokens": 2660,
+        "truncated": false
+      },
+      {
+        "path": "config.py",
+        "bytes": 3720,
+        "tokens": 1002,
+        "truncated": false
+      },
+      {
+        "path": "db.py",
+        "bytes": 14822,
+        "tokens": 521,
+        "truncated": true
+      },
+      {
+        "path": "engine.py",
+        "bytes": 37972,
+        "tokens": 289,
+        "truncated": true
+      }
+    ],
+    "size_mb": 184.91,
+    "bake_s": 1532.52,
+    "created_at": "2026-12-23T06:20:44.115443+00:00"
+  },
+  "hcart_v2_ssd_load_ms": 154.7,
+  "recall_score": "1/3",
+  "probes": [
+    {
+      "id": "P1_early_cartridge",
+      "ok": true,
+      "matched": [
+        "HCART001",
+        "node_modules"
+      ],
+      "expected": [
+        "HCART001",
+        "node_modules"
+      ],
+      "mount_ms": 64.5,
+      "ttft_s": 5.78,
+      "tps": 3.21,
+      "ans": "Magic: `HCART_MAGIC = b\"HCART001\"` (8 byte). SKIP_DIRS: `.git`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `.venv`, `venv`, `env`, `dist`, `build`, `target`, `bin`, `obj`, `.pytest_cache`, `.mypy_cache`, `.next`, `.nuxt`, `coverage`, `models`, `chrome_profile`."
+    },
+    {
+      "id": "P2_mid_tools",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "resolve_in_sandbox"
+      ],
+      "mount_ms": 71.8,
+      "ttft_s": 7.86,
+      "tps": 2.68,
+      "ans": "## FILE: tools.py\n```py\nfrom __future__ import annotations\n\nimport json\nimport os\nimport re\nimport shutil\nimport subprocess\nimport sys\nimport time\nfrom pathlib import Path\nfrom typing import Any, Callable, Dict, List, Optional, Tuple\n\nfrom .config import DEFAULT_WORKSPACE_DIR\n\nTOOL_SCHEMA = [\n    {\n        \"type\": \"function\",\n        \"function\": {\n            \"name\": \"read_file\",\n            \"description\": \"Read a file inside the project root. Path is relative to project root.\",\n            \"parameters\": {\n                \"type\": \"object\",\n                \"properties\": {\n                    \"path\": {\"type\": \"string\", \""
+    },
+    {
+      "id": "P3_late_server",
+      "ok": false,
+      "matched": [],
+      "expected": [
+        "/api/cartridges/bake",
+        "/api/cartridges/mount"
+      ],
+      "mount_ms": 497.3,
+      "ttft_s": 5.82,
+      "tps": 3.47,
+      "ans": "## Short answer\n\nThe mounted cartridge only contains `__init__.py`, `cartridge.py`, `chrome_controller.py`, `cloud_bridge.py`, `config.py`, `db.py` (truncated), and `engine.py` (truncated) — **`server.py` is not mounted**, so its endpoint list cannot be read verbatim.\n\n## What the mounted source *does* tell us\n\nFrom `cartridge.py`, the cartridge layer exposes exactly these operations, which the HTTP layer must wrap:\n\n| Function in `cartridge.py` | Implied endpoint |\n|---|---|\n| `ensure_cartridge_dirs()` | (init, no endpoint) |\n| `collect_project_files(root_dir, include"
+    }
+  ]
+}

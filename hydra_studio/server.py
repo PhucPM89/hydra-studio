@@ -27,7 +27,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 cfg = AppConfig()
 db = HistoryDB()
 tools = HydraToolRegistry()
-engine = HydraAgentEngine(tools=tools, max_ctx=8192, threads=8)
+engine = HydraAgentEngine(tools=tools, max_ctx=32768, threads=8)
 tunnel = CloudTunnelManager(port=8765)
 
 
@@ -180,7 +180,7 @@ class TunnelStartReq(BaseModel):
 class CartridgeBakeReq(BaseModel):
     project_id: Optional[str] = None
     name: Optional[str] = None
-    max_tokens: int = 5800
+    max_tokens: int = 24000
 
 
 class CartridgeMountReq(BaseModel):
@@ -337,7 +337,7 @@ def api_bake_cartridge(req: CartridgeBakeReq):
         res = engine.bake_project_cartridge(
             root_dir=root,
             name=req.name or root.name,
-            max_tokens=max(1024, min(6400, int(req.max_tokens))),
+            max_tokens=max(1024, min(28000, int(req.max_tokens))),
             auto_mount=True,
         )
         return {"ok": True, "cartridge": res, "active": engine.active_cartridge_info()}

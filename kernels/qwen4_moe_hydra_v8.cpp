@@ -721,6 +721,9 @@ struct Hydra8Engine {
 
     // UNIFIED SINGLE-POOL Exclusive 3-Tier Cache (auto-detects v8 860,160 B or v12 1,277,952 B!)
     bool     is_v12     = false;
+    bool     kv_q84     = true;  // Q8-Key (544B/tok) + Q4-Val (288B/tok) -> 32K ctx in 3.09 GiB VRAM!
+    size_t   k_tok_bytes = 544;
+    size_t   v_tok_bytes = 288;
     uint64_t exp_stride = V8_EXP_STRIDE;
     uint64_t mat_bytes  = V8_MAT_BYTES;
     size_t   row_bytes  = 560;
@@ -2070,8 +2073,8 @@ struct Hydra8Engine {
         fclose(fm);
         total_ram_bytes += exps_sz;
 
-        mtp.d_k_cache       = alloc_gpu((size_t)max_ctx * 512 * sizeof(uint16_t));
-        mtp.d_v_cache       = alloc_gpu((size_t)max_ctx * 512 * sizeof(uint16_t));
+        mtp.d_k_cache       = alloc_gpu((size_t)max_ctx * k_tok_bytes);
+        mtp.d_v_cache       = alloc_gpu((size_t)max_ctx * v_tok_bytes);
         mtp.d_eh_in         = alloc_gpu(4 * 4096 * sizeof(float));
         mtp.d_mtp_hc        = alloc_gpu(8192 * sizeof(float));
         mtp.d_last_trunk_hc = alloc_gpu(8192 * sizeof(float));
@@ -2236,8 +2239,12 @@ EXPORT void* hydra7_load(
     MK_K(k_gdn_l2_b,      "gdn_qk_l2_norm_batch");
     MK_K(k_gdn_step_b,    "gdn_recurrent_step_batch");
     MK_K(k_gdn_replay,    "gdn_rollback_replay");
-    MK_K(k_gqa_qk_b,      "gqa_qknorm_imrope_kvwrite_batch_f16");
-    MK_K(k_gqa_attn_b,    "gqa_attn_sigmoid_gate_batch_f16");
+    eng->kv_q84 = (getenv("HYDRA_KV_F16") == nullptr);
+    eng->k_tok_bytes = eng->kv_q84 ? 544 : 1024;
+    eng->v_tok_bytes = eng->kv_q84 ? 288 : 1024;
+
+    MK_K(k_gqa_qk_b,      eng->kv_q84 ? "gqa_qknorm_imrope_kvwrite_batch_q84" : "gqa_qknorm_imrope_kvwrite_batch_f16");
+    MK_K(k_gqa_attn_b,    eng->kv_q84 ? "gqa_attn_sigmoid_gate_batch_q84"     : "gqa_attn_sigmoid_gate_batch_f16");
     MK_K(k_swiglu,        "swiglu_mul");
     MK_K(k_shexp_add_b,   "shexp_gate_add_batch");
     MK_K(k_vadd,          "vec_add_inplace");
@@ -2272,7 +2279,9 @@ EXPORT void* hydra7_load(
     eng->d_hsigns = eng->alloc_gpu(sizeof(HYDRA_V8_HSIGNS_2048), HYDRA_V8_HSIGNS_2048);
 
     { const DirEntry& de = read_entry("token_embd.weight"); eng->tok_embd_q8 = rbuf; eng->total_ram_bytes += de.nbytes; }
-    const bool lm_q8 = (getenv("HYDRA_LM_Q8") != nullptr);
+    const bool lm_q8   = (getenv("HYDRA_LM_Q8") != nullptr);
+    const bool core_q8 = (getenv("HYDRA_CORE_Q8") != nullptr);
+    auto upload_core = [&](const std::string& nm) -> Q8SoA { return core_q8 ? upload_q8(nm) : upload_q4(nm); };
     eng->d_output      = lm_q8 ? upload_q8("output.weight") : upload_q4("output.weight");
     eng->d_out_hc_norm = upload_raw("output_hc_norm.weight");
     eng->d_out_hc_down = upload_q4 ("output_hc_down.weight");
@@ -2297,10 +2306,10 @@ EXPORT void* hydra7_load(
         ly.hc_attn_down_inject = upload_q4(p + "hc_attn_down_inject.weight");
         ly.hc_attn_up = upload_q4(p + "hc_attn_up.weight");
         if (ly.is_recr) {
-            ly.attn_qkv_gate = upload_q4(p + "attn_qkv_gate.weight"); ly.ssm_beta_alpha = upload_q8(p + "ssm_beta_alpha.weight");
+            ly.attn_qkv_gate = upload_core(p + "attn_qkv_gate.weight"); ly.ssm_beta_alpha = upload_q8(p + "ssm_beta_alpha.weight");
             ly.ssm_dt = upload_raw(p + "ssm_dt.bias"); ly.ssm_a = upload_raw(p + "ssm_a");
             ly.ssm_conv1d = upload_raw(p + "ssm_conv1d.weight"); ly.ssm_norm = upload_raw(p + "ssm_norm.weight");
-            ly.ssm_out = upload_q4(p + "ssm_out.weight");
+            ly.ssm_out = upload_core(p + "ssm_out.weight");
             ly.d_conv_state   = eng->alloc_gpu(3 * 8192 * 4);
             ly.d_conv_snaps   = eng->alloc_gpu(MAX_B * 3 * 8192 * 4);
             ly.d_ssm_state    = eng->alloc_gpu(32 * 128 * 128 * 4);
@@ -2308,17 +2317,17 @@ EXPORT void* hydra7_load(
             ly.d_conv_out_bak = eng->alloc_gpu(MAX_B * 8192 * 4);
             ly.d_ba_bak       = eng->alloc_gpu(MAX_B * 64 * 4);
         } else {
-            ly.attn_q = upload_q4(p + "attn_q.weight"); ly.attn_q_norm = upload_raw(p + "attn_q_norm.weight");
-            ly.attn_k = upload_q4(p + "attn_k.weight"); ly.attn_k_norm = upload_raw(p + "attn_k_norm.weight");
-            ly.attn_v = upload_q4(p + "attn_v.weight"); ly.attn_output = upload_q4(p + "attn_output.weight");
-            ly.d_k_cache = eng->alloc_gpu((size_t)max_ctx * 512 * sizeof(uint16_t));
-            ly.d_v_cache = eng->alloc_gpu((size_t)max_ctx * 512 * sizeof(uint16_t));
+            ly.attn_q = upload_core(p + "attn_q.weight"); ly.attn_q_norm = upload_raw(p + "attn_q_norm.weight");
+            ly.attn_k = upload_core(p + "attn_k.weight"); ly.attn_k_norm = upload_raw(p + "attn_k_norm.weight");
+            ly.attn_v = upload_core(p + "attn_v.weight"); ly.attn_output = upload_core(p + "attn_output.weight");
+            ly.d_k_cache = eng->alloc_gpu((size_t)max_ctx * eng->k_tok_bytes);
+            ly.d_v_cache = eng->alloc_gpu((size_t)max_ctx * eng->v_tok_bytes);
         }
         ly.hc_ffn_norm = upload_raw(p + "hc_ffn_norm.weight");
         ly.hc_ffn_down_inject = upload_q4(p + "hc_ffn_down_inject.weight");
         ly.hc_ffn_up = upload_q4(p + "hc_ffn_up.weight");
-        ly.shexp_gate = upload_q4(p + "ffn_gate_shexp.weight"); ly.shexp_up = upload_q4(p + "ffn_up_shexp.weight");
-        ly.shexp_down = upload_q4(p + "ffn_down_shexp.weight"); ly.shexp_gate_inp = upload_raw(p + "ffn_gate_inp_shexp.weight");
+        ly.shexp_gate = upload_core(p + "ffn_gate_shexp.weight"); ly.shexp_up = upload_core(p + "ffn_up_shexp.weight");
+        ly.shexp_down = upload_core(p + "ffn_down_shexp.weight"); ly.shexp_gate_inp = upload_raw(p + "ffn_gate_inp_shexp.weight");
         const DirEntry& rde = read_entry(p + "ffn_gate_inp.weight");
         ly.router_q8 = eng->upload_f32_as_q8_soa((const float*)rbuf.data(), rde.d0, rde.d1);
         std::vector<int32_t> neg1_256(256, -1);
@@ -2403,16 +2412,19 @@ EXPORT void* hydra7_load(
 
 struct StateSnapshot {
     int n_pos = 0;
+    bool kv_q84 = true;
+    size_t k_tok_bytes = 544;
+    size_t v_tok_bytes = 288;
     std::vector<int32_t> tok_history;
     std::vector<float> ple_conv_hist;
     std::vector<std::vector<float>> conv_states;
     std::vector<std::vector<float>> ssm_states;
-    std::vector<std::vector<uint16_t>> k_caches; // FP16 KV!
-    std::vector<std::vector<uint16_t>> v_caches; // FP16 KV!
+    std::vector<std::vector<uint8_t>> k_caches;
+    std::vector<std::vector<uint8_t>> v_caches;
     bool has_mtp = false;
     std::vector<float> mtp_last_trunk_hc;
-    std::vector<uint16_t> mtp_k_cache;
-    std::vector<uint16_t> mtp_v_cache;
+    std::vector<uint8_t> mtp_k_cache;
+    std::vector<uint8_t> mtp_v_cache;
 };
 
 EXPORT void* hydra7_save_state(void* h, int n_pos) {
@@ -2420,6 +2432,9 @@ EXPORT void* hydra7_save_state(void* h, int n_pos) {
     if (!eng || n_pos < 0 || n_pos > eng->max_ctx) return nullptr;
     auto* s = new StateSnapshot();
     s->n_pos = n_pos;
+    s->kv_q84 = eng->kv_q84;
+    s->k_tok_bytes = eng->k_tok_bytes;
+    s->v_tok_bytes = eng->v_tok_bytes;
     s->tok_history = eng->tok_history;
     if ((int)s->tok_history.size() > n_pos) s->tok_history.resize(n_pos);
     s->ple_conv_hist.resize(9 * 8192);
@@ -2428,29 +2443,30 @@ EXPORT void* hydra7_save_state(void* h, int n_pos) {
     s->ssm_states.resize(eng->hdr.L);
     s->k_caches.resize(eng->hdr.L);
     s->v_caches.resize(eng->hdr.L);
-    const size_t kv_elems = (size_t)n_pos * 512;
+    const size_t k_bytes = (size_t)n_pos * eng->k_tok_bytes;
+    const size_t v_bytes = (size_t)n_pos * eng->v_tok_bytes;
     for (int l = 0; l < eng->hdr.L; ++l) {
         if (eng->layers[l].is_recr) {
             s->conv_states[l].resize(3 * 8192);
             s->ssm_states[l].resize(32 * 128 * 128);
             eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_conv_state, 0, 0, s->conv_states[l].size() * 4, s->conv_states[l].data(), 0, nullptr, nullptr);
             eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_ssm_state,  0, 0, s->ssm_states[l].size()  * 4, s->ssm_states[l].data(),  0, nullptr, nullptr);
-        } else if (kv_elems > 0) {
-            s->k_caches[l].resize(kv_elems);
-            s->v_caches[l].resize(kv_elems);
-            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_k_cache, 0, 0, kv_elems * 2, s->k_caches[l].data(), 0, nullptr, nullptr);
-            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_v_cache, 0, 0, kv_elems * 2, s->v_caches[l].data(), 0, nullptr, nullptr);
+        } else if (n_pos > 0) {
+            s->k_caches[l].resize(k_bytes);
+            s->v_caches[l].resize(v_bytes);
+            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_k_cache, 0, 0, k_bytes, s->k_caches[l].data(), 0, nullptr, nullptr);
+            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->layers[l].d_v_cache, 0, 0, v_bytes, s->v_caches[l].data(), 0, nullptr, nullptr);
         }
     }
     if (eng->mtp.loaded) {
         s->has_mtp = true;
         s->mtp_last_trunk_hc.resize(8192);
         eng->cl.EnqueueReadBuffer(eng->q_comp, eng->mtp.d_last_trunk_hc, 0, 0, 8192 * 4, s->mtp_last_trunk_hc.data(), 0, nullptr, nullptr);
-        if (kv_elems > 0) {
-            s->mtp_k_cache.resize(kv_elems);
-            s->mtp_v_cache.resize(kv_elems);
-            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->mtp.d_k_cache, 0, 0, kv_elems * 2, s->mtp_k_cache.data(), 0, nullptr, nullptr);
-            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->mtp.d_v_cache, 0, 0, kv_elems * 2, s->mtp_v_cache.data(), 0, nullptr, nullptr);
+        if (n_pos > 0) {
+            s->mtp_k_cache.resize(k_bytes);
+            s->mtp_v_cache.resize(v_bytes);
+            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->mtp.d_k_cache, 0, 0, k_bytes, s->mtp_k_cache.data(), 0, nullptr, nullptr);
+            eng->cl.EnqueueReadBuffer(eng->q_comp, eng->mtp.d_v_cache, 0, 0, v_bytes, s->mtp_v_cache.data(), 0, nullptr, nullptr);
         }
     }
     eng->cl.Finish(eng->q_comp);
@@ -2460,24 +2476,25 @@ EXPORT void* hydra7_save_state(void* h, int n_pos) {
 EXPORT void hydra7_restore_state(void* h, void* snap_ptr) {
     auto* eng = (Hydra8Engine*)h;
     auto* s = (StateSnapshot*)snap_ptr;
-    if (!eng || !s) return;
+    if (!eng || !s || s->kv_q84 != eng->kv_q84) return;
     eng->tok_history = s->tok_history;
     eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->d_ple_conv_hist, 0, 0, s->ple_conv_hist.size() * 4, s->ple_conv_hist.data(), 0, nullptr, nullptr);
-    const size_t kv_elems = (size_t)s->n_pos * 512;
+    const size_t k_bytes = (size_t)s->n_pos * s->k_tok_bytes;
+    const size_t v_bytes = (size_t)s->n_pos * s->v_tok_bytes;
     for (int l = 0; l < eng->hdr.L; ++l) {
         if (eng->layers[l].is_recr) {
             eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_conv_state, 0, 0, s->conv_states[l].size() * 4, s->conv_states[l].data(), 0, nullptr, nullptr);
             eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_ssm_state,  0, 0, s->ssm_states[l].size()  * 4, s->ssm_states[l].data(),  0, nullptr, nullptr);
-        } else if (kv_elems > 0) {
-            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_k_cache, 0, 0, kv_elems * 2, s->k_caches[l].data(), 0, nullptr, nullptr);
-            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_v_cache, 0, 0, kv_elems * 2, s->v_caches[l].data(), 0, nullptr, nullptr);
+        } else if (s->n_pos > 0) {
+            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_k_cache, 0, 0, k_bytes, s->k_caches[l].data(), 0, nullptr, nullptr);
+            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->layers[l].d_v_cache, 0, 0, v_bytes, s->v_caches[l].data(), 0, nullptr, nullptr);
         }
     }
     if (s->has_mtp && eng->mtp.loaded) {
         eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->mtp.d_last_trunk_hc, 0, 0, 8192 * 4, s->mtp_last_trunk_hc.data(), 0, nullptr, nullptr);
-        if (kv_elems > 0) {
-            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->mtp.d_k_cache, 0, 0, kv_elems * 2, s->mtp_k_cache.data(), 0, nullptr, nullptr);
-            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->mtp.d_v_cache, 0, 0, kv_elems * 2, s->mtp_v_cache.data(), 0, nullptr, nullptr);
+        if (s->n_pos > 0) {
+            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->mtp.d_k_cache, 0, 0, k_bytes, s->mtp_k_cache.data(), 0, nullptr, nullptr);
+            eng->cl.EnqueueWriteBuffer(eng->q_comp, eng->mtp.d_v_cache, 0, 0, v_bytes, s->mtp_v_cache.data(), 0, nullptr, nullptr);
         }
     }
     eng->cl.Finish(eng->q_comp);
@@ -2488,7 +2505,7 @@ EXPORT int hydra7_save_state_file(void* snap_ptr, const char* path) {
     if (!s || !path) return 0;
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
-    const char magic[8] = {'H','Y','D','S','N','A','P','2'};
+    const char magic[8] = {'H','Y','D','S','N','A','P', s->kv_q84 ? '3' : '2'};
     int32_t L = (int32_t)s->conv_states.size();
     int32_t n_tok = (int32_t)s->tok_history.size();
     int32_t has_m = s->has_mtp ? 1 : 0;
@@ -2506,15 +2523,15 @@ EXPORT int hydra7_save_state_file(void* snap_ptr, const char* path) {
             fwrite(s->conv_states[l].data(), 4, s->conv_states[l].size(), f);
             fwrite(s->ssm_states[l].data(), 4, s->ssm_states[l].size(), f);
         } else if (!s->k_caches[l].empty()) {
-            fwrite(s->k_caches[l].data(), 2, s->k_caches[l].size(), f);
-            fwrite(s->v_caches[l].data(), 2, s->v_caches[l].size(), f);
+            fwrite(s->k_caches[l].data(), 1, s->k_caches[l].size(), f);
+            fwrite(s->v_caches[l].data(), 1, s->v_caches[l].size(), f);
         }
     }
     if (has_m) {
         fwrite(s->mtp_last_trunk_hc.data(), 4, 8192, f);
         if (!s->mtp_k_cache.empty()) {
-            fwrite(s->mtp_k_cache.data(), 2, s->mtp_k_cache.size(), f);
-            fwrite(s->mtp_v_cache.data(), 2, s->mtp_v_cache.size(), f);
+            fwrite(s->mtp_k_cache.data(), 1, s->mtp_k_cache.size(), f);
+            fwrite(s->mtp_v_cache.data(), 1, s->mtp_v_cache.size(), f);
         }
     }
     fclose(f);
@@ -2528,7 +2545,8 @@ EXPORT void* hydra7_load_state_file(void* h, const char* path) {
     if (!f) return nullptr;
     char magic[8] = {};
     int32_t n_pos = 0, L = 0, n_tok = 0, has_m = 0;
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "HYDSNAP2", 8) != 0 ||
+    const char exp_magic[8] = {'H','Y','D','S','N','A','P', eng->kv_q84 ? '3' : '2'};
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, exp_magic, 8) != 0 ||
         fread(&n_pos, 4, 1, f) != 1 || fread(&L, 4, 1, f) != 1 ||
         fread(&n_tok, 4, 1, f) != 1 || fread(&has_m, 4, 1, f) != 1 ||
         L != eng->hdr.L || n_pos < 0 || n_pos > eng->max_ctx) {
@@ -2536,6 +2554,9 @@ EXPORT void* hydra7_load_state_file(void* h, const char* path) {
     }
     auto* s = new StateSnapshot();
     s->n_pos = n_pos;
+    s->kv_q84 = eng->kv_q84;
+    s->k_tok_bytes = eng->k_tok_bytes;
+    s->v_tok_bytes = eng->v_tok_bytes;
     s->has_mtp = (has_m != 0);
     s->tok_history.resize((size_t)n_tok);
     if (n_tok > 0) fread(s->tok_history.data(), 4, (size_t)n_tok, f);
@@ -2543,7 +2564,8 @@ EXPORT void* hydra7_load_state_file(void* h, const char* path) {
     fread(s->ple_conv_hist.data(), 4, s->ple_conv_hist.size(), f);
     s->conv_states.resize(L); s->ssm_states.resize(L);
     s->k_caches.resize(L); s->v_caches.resize(L);
-    const size_t kv_elems = (size_t)n_pos * 512;
+    const size_t k_bytes = (size_t)n_pos * s->k_tok_bytes;
+    const size_t v_bytes = (size_t)n_pos * s->v_tok_bytes;
     for (int l = 0; l < L; ++l) {
         int32_t is_r = 0;
         fread(&is_r, 4, 1, f);
@@ -2552,21 +2574,21 @@ EXPORT void* hydra7_load_state_file(void* h, const char* path) {
             s->ssm_states[l].resize(32 * 128 * 128);
             fread(s->conv_states[l].data(), 4, s->conv_states[l].size(), f);
             fread(s->ssm_states[l].data(), 4, s->ssm_states[l].size(), f);
-        } else if (kv_elems > 0) {
-            s->k_caches[l].resize(kv_elems);
-            s->v_caches[l].resize(kv_elems);
-            fread(s->k_caches[l].data(), 2, kv_elems, f);
-            fread(s->v_caches[l].data(), 2, kv_elems, f);
+        } else if (n_pos > 0) {
+            s->k_caches[l].resize(k_bytes);
+            s->v_caches[l].resize(v_bytes);
+            fread(s->k_caches[l].data(), 1, k_bytes, f);
+            fread(s->v_caches[l].data(), 1, v_bytes, f);
         }
     }
     if (s->has_mtp) {
         s->mtp_last_trunk_hc.resize(8192);
         fread(s->mtp_last_trunk_hc.data(), 4, 8192, f);
-        if (kv_elems > 0) {
-            s->mtp_k_cache.resize(kv_elems);
-            s->mtp_v_cache.resize(kv_elems);
-            fread(s->mtp_k_cache.data(), 2, kv_elems, f);
-            fread(s->mtp_v_cache.data(), 2, kv_elems, f);
+        if (n_pos > 0) {
+            s->mtp_k_cache.resize(k_bytes);
+            s->mtp_v_cache.resize(v_bytes);
+            fread(s->mtp_k_cache.data(), 1, k_bytes, f);
+            fread(s->mtp_v_cache.data(), 1, v_bytes, f);
         }
     }
     fclose(f);

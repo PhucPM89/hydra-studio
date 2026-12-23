@@ -93,6 +93,14 @@ def build_cartridge_prefix(
     """
     root = root_dir.resolve()
     files = file_list if file_list is not None else collect_project_files(root)
+    # Keep root-level code files first, and sort .html/.css/.json after core source code
+    def _file_prio(p: Path) -> Tuple[int, str]:
+        ext = p.suffix.lower()
+        prio = 2 if ext in {".html", ".css", ".json", ".txt", ".md"} else 0
+        return (prio, p.as_posix().lower())
+
+    files = sorted(files, key=_file_prio)
+    per_file_cap = max(2400, max_tokens // 2) if len(files) > 2 else max_tokens
 
     sys_intro = (
         "<|im_start|>system\n"
@@ -127,8 +135,9 @@ def build_cartridge_prefix(
         chunk = f"\n## FILE: {rel}\n```{lang}\n{raw}\n```\n"
         tlen = len(tok.encode(chunk, add_special_tokens=False).ids)
         truncated = False
-        if used + tlen > max_tokens - 24:
-            avail_toks = max_tokens - used - 48
+        eff_limit = min(max_tokens - used - 24, per_file_cap)
+        if tlen > eff_limit:
+            avail_toks = min(max_tokens - used - 48, per_file_cap)
             if avail_toks < 120:
                 continue
             avail_chars = max(320, int(avail_toks * 3.1))
@@ -151,8 +160,8 @@ def build_cartridge_prefix(
 
 
 def write_hcart_file(out_path: Path, meta: Dict[str, Any], snap_payload: bytes) -> int:
-    """Write a single portable HCART001 container file: [Magic 8B][MetaLen 4B][MetaJSON][HYDSNAP2]."""
-    assert snap_payload[:8] == b"HYDSNAP2", "Invalid HYDSNAP2 payload"
+    """Write a single portable HCART001 container file: [Magic 8B][MetaLen 4B][MetaJSON][HYDSNAP2/3]."""
+    assert snap_payload[:8] in (b"HYDSNAP2", b"HYDSNAP3"), f"Invalid HYDSNAP payload: {snap_payload[:8]!r}"
     meta_bytes = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:

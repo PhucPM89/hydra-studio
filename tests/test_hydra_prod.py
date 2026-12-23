@@ -230,8 +230,8 @@ def test_hcart_container_and_api_safety(tmp_path: Path):
     found = collect_project_files(proj)
     assert [p.name for p in found] == ["app.py"]
 
-    # 2) Portable HCART001 container roundtrip + cached HYDSNAP2 slice
-    fake_snap = b"HYDSNAP2" + b"\x01\x02\x03\x04" * 256
+    # 2) Portable HCART001 container roundtrip + cached HYDSNAP3 slice
+    fake_snap = b"HYDSNAP3" + b"\x01\x02\x03\x04" * 256
     hcart_file = tmp_path / "sample.hcart"
     meta_in = {
         "version": 1,

@@ -1226,4 +1226,155 @@ __kernel void gqa_attn_sigmoid_gate_batch_f16(
     float g = sigmoid_f(q_full[u * 8192 + hq * 512 + 256 + i]);
     attn_out[u * 4096 + hq * 256 + i] = val * g;
 }
+
+// ----------------------------------------------------------------------------
+// 19. HYDRA v13 Q8-Key / Q4-Value Quantized GQA KV-Cache (32K Context in 3.09 GiB VRAM!)
+//     K layout per token: 544 B = char k_q[2][256] (512B) + half k_s[2][8] (32B)
+//     V layout per token: 288 B = uchar v_q[2][128] (256B, nibbles) + half v_s[2][8] (32B)
+//     1-Barrier Double-Buffered Wave32 Flash-GQA (~8x fewer barriers + 2.46x less BW!)
+// ----------------------------------------------------------------------------
+__kernel void gqa_qknorm_imrope_kvwrite_batch_q84(
+    __global const float* q_full,
+    __global const float* k_raw,
+    __global const float* v_raw,
+    __global const float* q_norm_w,
+    __global const float* k_norm_w,
+    __global float* q_out,
+    __global uchar* k_cache,
+    __global uchar* v_cache,
+    const int start_pos,
+    const float eps)
+{
+    const int wg_all = get_group_id(0);
+    const int u  = wg_all / 18;
+    const int wg = wg_all - u * 18;
+    const int i  = get_local_id(0);
+    const int wave = i >> 5;
+    const int lane = i & 31;
+    const bool is_k = (wg >= 16);
+    const int h = is_k ? (wg - 16) : wg;
+    const int pos = start_pos + u;
+
+    float v = is_k ? k_raw[u * 512 + h * 256 + i] : q_full[u * 8192 + h * 512 + i];
+    __local float buf[256];
+    __local float red[256];
+    buf[i] = v; red[i] = v * v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int st = 128; st > 0; st >>= 1) { if (i < st) red[i] += red[i + st]; barrier(CLK_LOCAL_MEM_FENCE); }
+    float inv = rsqrt(red[0] * (1.0f / 256.0f) + eps);
+    buf[i] = buf[i] * inv * (is_k ? k_norm_w[i] : q_norm_w[i]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float out_v = buf[i];
+    if (i < 64) {
+        int pair = (i < 32) ? i : (i - 32);
+        float freq = (float)pos * pow(10000000.0f, -2.0f * (float)pair / 64.0f);
+        float c = cos(freq), s = sin(freq);
+        float x0 = buf[pair], x1 = buf[pair + 32];
+        out_v = (i < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+    }
+
+    if (!is_k) {
+        q_out[u * 4096 + h * 256 + i] = out_v;
+        return;
+    }
+
+    // 1) Quantize K head (256 floats -> 8 groups x 32) to symmetric Q8_0 (544 B/tok)
+    volatile __local float rmax[8][32];
+    volatile __local float* rm = rmax[wave];
+    rm[lane] = fabs(out_v);
+    if (lane < 16) rm[lane] = fmax(rm[lane], rm[lane + 16]);
+    if (lane < 8)  rm[lane] = fmax(rm[lane], rm[lane + 8]);
+    if (lane < 4)  rm[lane] = fmax(rm[lane], rm[lane + 4]);
+    if (lane < 2)  rm[lane] = fmax(rm[lane], rm[lane + 2]);
+    if (lane == 0) rm[0] = fmax(rm[0], rm[1]);
+    float amax_k = rm[0];
+    float sk = (amax_k > 0.0f) ? (amax_k * (1.0f / 127.0f)) : 0.0f;
+    float ik = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
+    int qk = clamp((int)rint(out_v * ik), -127, 127);
+
+    const ulong k_base = (ulong)pos * 544ul;
+    k_cache[k_base + (ulong)(h * 256 + i)] = (uchar)(char)qk;
+    if (lane == 0) vstore_half(sk, h * 8 + wave, (__global half*)(k_cache + k_base + 512ul));
+
+    // 2) Quantize V head (256 floats -> 8 groups x 32) to symmetric Q4_0 (288 B/tok)
+    float vv = v_raw[u * 512 + h * 256 + i];
+    rm[lane] = fabs(vv);
+    if (lane < 16) rm[lane] = fmax(rm[lane], rm[lane + 16]);
+    if (lane < 8)  rm[lane] = fmax(rm[lane], rm[lane + 8]);
+    if (lane < 4)  rm[lane] = fmax(rm[lane], rm[lane + 4]);
+    if (lane < 2)  rm[lane] = fmax(rm[lane], rm[lane + 2]);
+    if (lane == 0) rm[0] = fmax(rm[0], rm[1]);
+    float amax_v = rm[0];
+    float sv = (amax_v > 0.0f) ? (amax_v * (1.0f / 7.0f)) : 0.0f;
+    float iv = (amax_v > 0.0f) ? (7.0f / amax_v) : 0.0f;
+    int qv = clamp((int)rint(vv * iv) + 8, 1, 15);
+
+    __local uchar qv_lds[8][32];
+    qv_lds[wave][lane] = (uchar)qv;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const ulong v_base = (ulong)pos * 288ul;
+    if (lane < 16) {
+        v_cache[v_base + (ulong)(h * 128 + wave * 16 + lane)] = (uchar)(qv_lds[wave][lane] | (qv_lds[wave][lane + 16] << 4));
+    }
+    if (lane == 0) vstore_half(sv, h * 8 + wave, (__global half*)(v_cache + v_base + 256ul));
+}
+
+__kernel void gqa_attn_sigmoid_gate_batch_q84(
+    __global const float* q_out,
+    __global const float* q_full,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global float* attn_out,
+    const int start_pos)
+{
+    const int wg  = get_group_id(0);
+    const int u   = wg >> 4;
+    const int hq  = wg & 15;
+    const int hkv = hq >> 3;
+    const int i   = get_local_id(0);
+    const int wave = i >> 5;
+    const int lane = i & 31;
+    const float q_i = q_out[u * 4096 + hq * 256 + i];
+    const int seq_len = start_pos + u + 1;
+    const float scale = 0.0625f;
+    const int s_idx = hkv * 8 + wave;
+    const int k_off_i = hkv * 256 + i;
+    const int v_off_i = hkv * 128 + wave * 16 + (lane & 15);
+    const bool v_hi = (lane >= 16);
+
+    __local float red[8][32];
+    __local float wsum[2][8];
+    float m_max = -1e30f, l_sum = 0.0f, acc_v = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const ulong k_base = (ulong)t * 544ul;
+        float sk = vload_half(s_idx, (__global const half*)(k_cache + k_base + 512ul));
+        float ki = (float)((char)k_cache[k_base + (ulong)k_off_i]) * sk;
+
+        float ws = wave32_reduce(red[wave], lane, q_i * ki);
+        const int db = t & 1;
+        if (lane == 0) wsum[db][wave] = ws;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float score = ((wsum[db][0] + wsum[db][1] + wsum[db][2] + wsum[db][3]) +
+                       (wsum[db][4] + wsum[db][5] + wsum[db][6] + wsum[db][7])) * scale;
+        float m_new = fmax(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float p     = exp(score - m_new);
+        l_sum = l_sum * alpha + p;
+
+        const ulong v_base = (ulong)t * 288ul;
+        float sv = vload_half(s_idx, (__global const half*)(v_cache + v_base + 256ul));
+        uchar vp = v_cache[v_base + (ulong)v_off_i];
+        int qv = v_hi ? (int)(vp >> 4) : (int)(vp & 0x0Fu);
+        acc_v = fma(p, (float)(qv - 8) * sv, acc_v * alpha);
+        m_max = m_new;
+    }
+
+    float val = (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+    float g = sigmoid_f(q_full[u * 8192 + hq * 512 + 256 + i]);
+    attn_out[u * 4096 + hq * 256 + i] = val * g;
+}
 )CL";

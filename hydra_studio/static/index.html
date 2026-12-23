@@ -703,8 +703,8 @@
       <div class="set-card">
         <div class="set-row">
           <div>
-            <div style="font-weight:600;">Bake dự án hiện tại → .hcart</div>
-            <div class="set-sub">Prefill 1 lần toàn bộ mã nguồn vào 30 tầng DeltaNet + 10 tầng GQA FP16 → nạp lại trong ~50ms không cần RAG.</div>
+            <div style="font-weight:600;">Bake dự án hiện tại → .hcart v2 (tối đa 24K tokens)</div>
+            <div class="set-sub">Prefill 1 lần toàn bộ mã nguồn vào 30 tầng DeltaNet + 10 tầng GQA Q8K/Q4V (32K ctx) → nạp lại trong ~80ms không cần RAG.</div>
           </div>
           <button id="bakeCartBtn" class="mini-pill pri" onclick="bakeCurrentProject()">Bake Project</button>
         </div>
@@ -745,7 +745,7 @@
         </div>
       </div>
       <div class="set-row">
-        <div><div>Engine Precision</div><div class="set-sub">HYDRA v11.4 · FP16 KV 8K ctx (RX 5500M)</div></div>
+        <div><div>Engine Precision</div><div class="set-sub">HYDRA v13 · Q8-K/Q4-V 32,768 ctx (RX 5500M)</div></div>
         <select id="precSel" class="set-inp" style="width:auto;" onchange="updatePrecision(this.value)">
           <option value="0.0" selected>Exact Top-8 (Best Quality)</option>
           <option value="0.11">Tail-Pruned (Max Speed)</option>
@@ -1684,7 +1684,7 @@ async function bakeCurrentProject() {
   try {
     const r = await fetch('/api/cartridges/bake', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ project_id: curProjectId, max_tokens: 5800 }),
+      body: JSON.stringify({ project_id: curProjectId, max_tokens: 24000 }),
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Bake failed');

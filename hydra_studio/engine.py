@@ -153,7 +153,7 @@ def _coerce_param(val: str) -> Any:
 class HydraAgentEngine:
     """Streaming HYDRA v11.3 engine with Warm Prefix Pre-Prefill + Strictly Append-Only KV Cache."""
 
-    def __init__(self, tools: HydraToolRegistry, max_ctx: int = 8192, threads: int = 8) -> None:
+    def __init__(self, tools: HydraToolRegistry, max_ctx: int = 32768, threads: int = 8) -> None:
         self.tools = tools
         self.max_ctx = max_ctx
         self.threads = threads
@@ -177,7 +177,7 @@ class HydraAgentEngine:
         self.h = None
         self.has_mtp = False
         self.engine_profile = "v11"
-        self.engine_version = "v11.4"
+        self.engine_version = "v13"
         self.logits_batch = np.empty((4, VOCAB_SIZE), dtype=np.float32)
         self.p_l0 = self.logits_batch[0].ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.p_lb = self.logits_batch.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
@@ -202,13 +202,13 @@ class HydraAgentEngine:
             use_v12 = bool(self.engine_profile == "v12" and v12_path and Path(v12_path).exists())
             exp_path = v12_path if use_v12 else self.manifest["experts_v8_bin"]
             exp_stride = 1277952 if use_v12 else 860160
-            self.engine_version = "v12" if use_v12 else "v11.4"
+            self.engine_version = "v12" if use_v12 else "v13"
 
-            # FP16 GQA KV Cache doubles context to 8192 in the EXACT SAME 3.09 GiB VRAM!
+            # Q8-Key / Q4-Val GQA KV Cache enables 32,768 context inside the EXACT SAME 3.10 GiB VRAM!
             if use_v12:
-                vram_a = 1250 if self.max_ctx >= 4096 else 1320
+                vram_a = 1160 if self.max_ctx >= 16384 else 1250
             else:
-                vram_a = 1860 if self.max_ctx >= 4096 else 1960
+                vram_a = 1730 if self.max_ctx >= 16384 else 1860
             avail_gb = psutil.virtual_memory().available / (1024 ** 3)
             budget_gb = max(0.6, min(4.2, avail_gb - 1.8))
             ram_a = int(budget_gb * (1024 ** 3) / exp_stride)
@@ -351,7 +351,7 @@ class HydraAgentEngine:
         self,
         root_dir: Path,
         name: Optional[str] = None,
-        max_tokens: int = 5800,
+        max_tokens: int = 24000,
         auto_mount: bool = True,
     ) -> Dict[str, Any]:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or root_dir.resolve().name or "project").strip()).strip("_").lower() or "project"
@@ -388,7 +388,7 @@ class HydraAgentEngine:
         return "<|im_start|>system\n" + "\n\n".join(sys_parts) + "<|im_end|>\n"
 
     def _snap_disk_path(self, key: str, sys_str: str) -> Path:
-        h = hashlib.sha256(f"{self.engine_version}|f16kv_v2|{self.max_ctx}|{self.tail_thresh:.2f}|{key}|{sys_str}".encode("utf-8")).hexdigest()[:12]
+        h = hashlib.sha256(f"{self.engine_version}|q84kv_v3|{self.max_ctx}|{self.tail_thresh:.2f}|{key}|{sys_str}".encode("utf-8")).hexdigest()[:12]
         d = APP_DATA_DIR / "snaps"
         d.mkdir(parents=True, exist_ok=True)
         return d / f"prefix_{key.replace(':', '_')}_{h}.snap"
